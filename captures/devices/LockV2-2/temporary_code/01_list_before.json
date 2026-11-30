@@ -1,0 +1,22 @@
+{
+  "request": {
+    "method": "LockV2.userManagement",
+    "params": {
+      "command": "getTemporaryCredentials",
+      "type": "RangeTime"
+    },
+    "targetDevice": "LockV2-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "command": "getTemporaryCredentials",
+      "credentials": []
+    },
+    "desc": "Success",
+    "method": "LockV2.userManagement",
+    "msgid": 1795946101934,
+    "time": 1795946101934
+  }
+}
