@@ -331,12 +331,8 @@ Real-time updates require MQTT. If updates only happen on HA restart, check that
 
 ## Contributing
 
-Contributions are welcome. To add support for additional device types:
-
-1. Check the [YoLink Local API documentation](https://doc.yosmart.com/docs/protocol/local_hub/localHubMethods)
-2. Follow the [Adding New Device Types](#adding-new-device-types) capture procedure above
-3. Add the device type to the appropriate platform file
-4. Submit a pull request
+See the [contributor guidelines](CONTRIBUTING.md) for pull request scope,
+required device captures, sanitization, and review criteria.
 
 ## License
 

@@ -14,11 +14,11 @@ from types import SimpleNamespace
 
 import aiohttp
 import pytest
-from capture_yolink_payloads import sanitize_value
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from sanitize_yolink_captures import sanitize_value
 
 import custom_components.yolocal as yolocal_module
 import custom_components.yolocal.api.client as client_module
