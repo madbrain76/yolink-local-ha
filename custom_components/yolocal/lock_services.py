@@ -181,7 +181,6 @@ def async_register_lock_services(hass: HomeAssistant) -> None:
         {
             vol.Required("user_id"): USER_ID,
             vol.Required("pin"): CODE,
-            vol.Optional("uses", default=0): vol.All(strict_int, vol.Range(min=0, max=255)),
             vol.Optional("daily_start"): DAILY_TIME,
             vol.Optional("daily_end"): DAILY_TIME,
         },

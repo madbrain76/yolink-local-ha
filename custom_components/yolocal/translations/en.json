@@ -76,10 +76,6 @@
           "name": "PIN",
           "description": "4-8 digits."
         },
-        "uses": {
-          "name": "Number of uses",
-          "description": "How many times the PIN works; 0 = unlimited."
-        },
         "daily_start": {
           "name": "Daily start",
           "description": "Time of day the PIN starts working. Leave both daily times empty for all day."

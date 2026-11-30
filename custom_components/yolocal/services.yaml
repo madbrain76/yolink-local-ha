@@ -36,10 +36,6 @@ add_lock_pin:
       required: true
       selector:
         text: {type: password}
-    uses:
-      default: 0
-      selector:
-        number: {min: 0, max: 255, mode: box}
     daily_start:
       selector:
         time:

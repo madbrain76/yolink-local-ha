@@ -220,7 +220,6 @@ def _describe_credential(credential: dict[str, Any], include_codes: bool) -> dic
     for key, name in (
         ("effectiveStartTime", "daily_start"),
         ("effectiveEndTime", "daily_end"),
-        ("effectiveTimes", "uses"),
     ):
         if credential.get(key) not in (None, ""):
             described[name] = credential[key]
@@ -274,7 +273,6 @@ class LockUserManagementMixin:
         self,
         user_id: int,
         pin: str,
-        uses: int = 0,
         daily_start: Any = None,
         daily_end: Any = None,
     ) -> dict[str, Any]:
@@ -283,7 +281,9 @@ class LockUserManagementMixin:
             "userId": _validate_user_id(user_id),
             "cipher": {"type": "Code", "secret": _encode_secret(_validate_code(pin, "PIN"))},
             "effectivePeriod": {"type": "disable"},
-            "effectiveTimes": _validate_id(uses, "uses", 255),
+            # The lock stores 0 (unlimited) whatever count is sent (captured
+            # in captures/devices/LockV2-2/user_pin), so no limit is offered.
+            "effectiveTimes": 0,
             **(_daily_window(daily_start, daily_end) or ALL_DAY),
         }
         result = await self._add_confirmed(
@@ -426,48 +426,67 @@ class LockUserManagementMixin:
             params, {"command": "getTemporaryCredentials", "type": yolink_type}
         )
 
-    async def _stored_after_unconfirmed_add(
-        self, read: dict[str, Any], sent: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        """Read credentials back; return the reply if one matches what was sent."""
-        for attempt in range(ADD_CHECK_ATTEMPTS):
-            await asyncio.sleep(ADD_CHECK_DELAY)
+    async def _read_credentials(
+        self, read: dict[str, Any], attempts: int = ADD_CHECK_ATTEMPTS
+    ) -> list[dict[str, Any]] | None:
+        """Read a credential list, retrying busy replies; None if it can't be read."""
+        for attempt in range(attempts):
             try:
                 result = await self.coordinator.async_user_management(
                     self._device.device_id, read
                 )
             except ApiError as err:
-                if err.code in RETRYABLE_READ and attempt + 1 < ADD_CHECK_ATTEMPTS:
+                if err.code in RETRYABLE_READ and attempt + 1 < attempts:
+                    await asyncio.sleep(ADD_CHECK_DELAY)
                     continue
                 return None
-            if not isinstance(result, dict):
+            credentials = result.get("credentials") if isinstance(result, dict) else None
+            if not isinstance(credentials, list):
                 return None
-            credentials = result.get("credentials")
-            for credential in credentials if isinstance(credentials, list) else []:
-                if isinstance(credential, dict) and _same_secret_and_window(credential, sent):
-                    return result
+            return [c for c in credentials if isinstance(c, dict)]
         return None
 
     async def _add_confirmed(
         self, params: dict[str, Any], read: dict[str, Any]
     ) -> dict[str, Any]:
-        """Send an add; after a 000201 reply, succeed only if the lock stored it."""
+        """Send an add. After a 000201 reply, succeed only if the lock stored it.
+
+        The hub can answer 000201 although the lock stored the credential
+        (captured). The list is read before the add so a credential that was
+        already there is never taken for the new one; after a 000201 the list
+        is read again and must hold a new credential matching the request's
+        secret and its whole schedule. Otherwise the add is reported as
+        unconfirmed. Returns the add reply, or the confirming read.
+        """
+        # One attempt: an unreachable lock shouldn't delay the add itself.
+        before = await self._read_credentials(read, attempts=1)
         try:
             return await self._user_management(params)
         except HomeAssistantError as err:
             cause = err.__cause__
             if not (isinstance(cause, ApiError) and cause.code == UNCONFIRMED_ADD):
                 raise
-            stored = await self._stored_after_unconfirmed_add(read, params)
-            if stored is None:
-                raise
-            _LOGGER.info(
-                "%s answered %s with %s, but the lock stored the credential",
-                self._device.name,
-                params["command"],
-                UNCONFIRMED_ADD,
-            )
-            return stored
+            if before is not None:
+                known = {c.get("id") for c in before}
+                for _attempt in range(ADD_CHECK_ATTEMPTS):
+                    await asyncio.sleep(ADD_CHECK_DELAY)
+                    after = await self._read_credentials(read)
+                    if after is not None and any(
+                        c.get("id") not in known and _matches_request(c, params)
+                        for c in after
+                    ):
+                        _LOGGER.info(
+                            "%s answered %s with %s, but the lock stored the credential",
+                            self._device.name,
+                            params["command"],
+                            UNCONFIRMED_ADD,
+                        )
+                        return {"credentials": after}
+            raise HomeAssistantError(
+                f"{self._device.name} did not confirm {params['command']} "
+                f"({UNCONFIRMED_ADD}) and the credential could not be confirmed on the "
+                "lock. It may still be applied: check the lock before trying again."
+            ) from err
 
     async def async_delete_temporary_code(self, code_id: int) -> None:
         await self._user_management(
@@ -475,17 +494,42 @@ class LockUserManagementMixin:
         )
 
 
-def _same_secret_and_window(credential: dict[str, Any], sent: dict[str, Any]) -> bool:
-    """A stored credential matches when its secret and any window equal what was sent."""
+def _hm_tuple(value: Any) -> tuple[int, int] | None:
+    try:
+        hours, minutes = str(value).split(":")
+        return int(hours), int(minutes)
+    except (TypeError, ValueError):
+        return None
+
+
+def _period(value: Any) -> tuple[str, list[str]]:
+    if not isinstance(value, dict):
+        return "disable", []
+    days = value.get("value") if isinstance(value.get("value"), list) else []
+    return str(value.get("type") or "disable"), sorted(str(day) for day in days)
+
+
+def _matches_request(credential: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """Whether a stored credential has the requested secret and schedule.
+
+    The lock keeps whole seconds (sent 1795946101940 read back 1795946101000).
+    A stored credential that omits a schedule field the request set does not
+    match; one that omits effectivePeriod reads as "disable" (captured for
+    RangeTime codes).
+    """
     cipher = credential.get("cipher")
     if not isinstance(cipher, dict) or cipher.get("secret") != sent["cipher"]["secret"]:
         return False
-    # The lock keeps whole seconds (sent 1795946101234 reads back 1795946101000).
     for key in ("startAt", "endAt"):
         if key in sent:
             stored = credential.get(key)
             if not isinstance(stored, int) or stored // 1000 != sent[key] // 1000:
                 return False
+    if _period(credential.get("effectivePeriod")) != _period(sent.get("effectivePeriod")):
+        return False
+    for key in ("effectiveStartTime", "effectiveEndTime"):
+        if key in sent and _hm_tuple(credential.get(key)) != _hm_tuple(sent[key]):
+            return False
     return True
 
 

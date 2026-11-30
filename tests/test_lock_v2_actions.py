@@ -49,16 +49,20 @@ def test_lock_credentials_are_masked_unless_requested() -> None:
 
 
 class RecordingLockUsers(LockUserManagementMixin):
-    """Lock user actions that record the userManagement params they send."""
+    """Lock user actions that record the userManagement params they send.
+
+    Writes go to sent; the credential reads an add makes first go to reads.
+    """
 
     def __init__(self) -> None:
         self._device = make_lock_v2("lockv2-users")
         self.sent: list[dict] = []
+        self.reads: list[dict] = []
 
         self.reply: dict = {}
 
         async def async_user_management(_device_id, params):
-            self.sent.append(params)
+            (self.reads if params["command"].startswith("get") else self.sent).append(params)
             return self.reply
 
         self.coordinator = SimpleNamespace(async_user_management=async_user_management)
@@ -186,7 +190,6 @@ def test_lock_ids_are_validated_before_any_request(bad) -> None:
         lambda: lock.async_delete_credential(user_id=bad, credential_id=1, credential_type="pin"),
         lambda: lock.async_delete_credential(user_id=1, credential_id=bad, credential_type="pin"),
         lambda: lock.async_delete_temporary_code(code_id=bad),
-        lambda: lock.async_add_pin(user_id=1, pin="2468", uses=bad),
     )
     for call in calls:
         with pytest.raises(ServiceValidationError):
@@ -599,7 +602,11 @@ def test_reads_pass_only_their_own_fields(monkeypatch, name, data) -> None:
 
 
 class ScriptedLockUsers(LockUserManagementMixin):
-    """Lock user actions whose userManagement replies are scripted per command."""
+    """Lock user actions whose userManagement replies are scripted.
+
+    The add answers add_error (or succeeds); each read pops the next entry of
+    reads: a dict is the reply, a str an error code.
+    """
 
     def __init__(self, add_error: str | None, reads: list) -> None:
         self._device = make_lock_v2("lockv2-scripted")
@@ -620,96 +627,153 @@ class ScriptedLockUsers(LockUserManagementMixin):
         self.coordinator = SimpleNamespace(async_user_management=async_user_management)
 
 
-
-def stored_code(code: str, start: datetime, end: datetime, *, ms_offset: int = 0) -> dict:
+def secret(code: str) -> str:
     import base64
 
-    return {"credentials": [{
-        "id": 65,
-        "cipher": {"type": "Password", "secret": base64.b64encode(code.encode()).decode()},
-        "startAt": int(start.timestamp()) * 1000 + ms_offset,
+    return base64.b64encode(code.encode()).decode()
+
+
+START = datetime(2026, 11, 29, 9, 55, 1, 234000, tzinfo=UTC)
+END = START + timedelta(minutes=15)
+
+
+def stored_code(code_id: int, code: str, start: datetime = START, end: datetime = END, **extra) -> dict:
+    return {
+        "id": code_id,
+        "cipher": {"type": "Password", "secret": secret(code)},
+        "startAt": int(start.timestamp()) * 1000,  # whole seconds, as captured
         "endAt": int(end.timestamp()) * 1000,
-    }]}
+        **extra,
+    }
 
 
+def codes(*stored: dict) -> dict:
+    return {"command": "getTemporaryCredentials", "credentials": list(stored)}
 
-def run_time_range_add(monkeypatch, add_error, reads):
+
+@pytest.fixture
+def no_wait(monkeypatch):
     monkeypatch.setattr("custom_components.yolocal.lock_users.ADD_CHECK_DELAY", 0)
     monkeypatch.setattr(
         "custom_components.yolocal.lock_users.dt_util.as_utc", lambda value: value, raising=False
     )
-    lock = ScriptedLockUsers(add_error, reads)
-    start = datetime(2026, 11, 29, 9, 55, 1, 234000, tzinfo=UTC)
-    end = start + timedelta(minutes=15)
-    return lock, start, end, lock.async_add_temporary_code(
-        code="482913", code_type="time_range", start=start, end=end
-    )
 
 
+def add_range(lock: ScriptedLockUsers, code: str = "482913"):
+    return lock.async_add_temporary_code(code=code, code_type="time_range", start=START, end=END)
 
-def test_unconfirmed_add_succeeds_when_the_code_reads_back(monkeypatch) -> None:
+
+def commands(lock: ScriptedLockUsers) -> list[str]:
+    return [p["command"] for p in lock.sent]
+
+
+def test_unconfirmed_add_succeeds_when_a_new_matching_code_reads_back(no_wait) -> None:
     """Captured: the hub answered the add with 000201, yet the lock stored the code."""
-    start = datetime(2026, 11, 29, 9, 55, 1, 234000, tzinfo=UTC)
-    end = start + timedelta(minutes=15)
-    lock, _s, _e, call = run_time_range_add(
-        monkeypatch, "000201", ["020104", stored_code("482913", start, end)]
-    )
-    asyncio.run(call)  # no error
-    assert [p["command"] for p in lock.sent] == [
-        "addTemporaryCredential", "getTemporaryCredentials", "getTemporaryCredentials",
+    lock = ScriptedLockUsers("000201", [codes(), "020104", codes(stored_code(65, "482913"))])
+    asyncio.run(add_range(lock))
+    assert commands(lock) == [
+        "getTemporaryCredentials", "addTemporaryCredential",
+        "getTemporaryCredentials", "getTemporaryCredentials",
     ]
-    assert lock.sent[1]["type"] == "RangeTime"
 
 
-
-def test_unconfirmed_add_fails_when_the_code_is_missing(monkeypatch) -> None:
-    other_window = datetime(2026, 11, 30, tzinfo=UTC)
-    lock, _s, _e, call = run_time_range_add(
-        monkeypatch,
-        "000201",
-        [{"credentials": []}, {"credentials": []},
-         stored_code("482913", other_window, other_window + timedelta(hours=1))],
-    )
-    with pytest.raises(HomeAssistantError, match="000201"):
-        asyncio.run(call)
-    assert len(lock.sent) == 4
+def test_preexisting_code_with_the_same_secret_is_not_taken_for_the_new_one(no_wait) -> None:
+    same = stored_code(40, "482913")
+    lock = ScriptedLockUsers("000201", [codes(same)] + [codes(same)] * 9)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(add_range(lock))
 
 
+def test_new_code_with_a_different_window_is_not_a_match(no_wait) -> None:
+    other = stored_code(65, "482913", start=START + timedelta(hours=1), end=END + timedelta(hours=1))
+    lock = ScriptedLockUsers("000201", [codes()] + [codes(other)] * 9)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(add_range(lock))
 
-def test_other_add_errors_are_not_read_back(monkeypatch) -> None:
-    lock, _s, _e, call = run_time_range_add(monkeypatch, "020104", [])
+
+def test_unconfirmed_recurring_code_must_match_days_and_daily_hours(no_wait) -> None:
+    def add(lock):
+        return lock.async_add_temporary_code(
+            code="482913", code_type="recurring", start=START, end=END + timedelta(days=30),
+            repeat="weekly", days=["1", "3"], daily_start="09:00:00", daily_end="12:00:00",
+        )
+
+    def recurring(**overrides):
+        fields = {"effectivePeriod": {"type": "weekly", "value": ["3", "1"]},
+                  "effectiveStartTime": "9:0", "effectiveEndTime": "12:0", **overrides}
+        return stored_code(70, "482913", end=END + timedelta(days=30), **fields)
+
+    ok = ScriptedLockUsers("000201", [codes(), codes(recurring())])
+    asyncio.run(add(ok))
+
+    for wrong in (
+        {"effectivePeriod": {"type": "weekly", "value": ["1"]}},
+        {"effectivePeriod": {"type": "monthly", "value": ["1", "3"]}},
+        {"effectiveStartTime": "8:0"},
+        {"effectiveEndTime": "13:0"},
+    ):
+        lock = ScriptedLockUsers("000201", [codes()] + [codes(recurring(**wrong))] * 9)
+        with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+            asyncio.run(add(lock))
+
+
+def test_unconfirmed_add_is_reported_when_the_code_is_missing(no_wait) -> None:
+    lock = ScriptedLockUsers("000201", [codes()] + [codes()] * 9)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed") as err:
+        asyncio.run(add_range(lock))
+    assert "482913" not in str(err.value)
+
+
+def test_unconfirmed_add_without_a_prior_list_is_reported(no_wait) -> None:
+    """No list before the add means a new credential can't be told apart."""
+    lock = ScriptedLockUsers("000201", ["000201", "000201", "000201"])
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(add_range(lock))
+    assert commands(lock).count("addTemporaryCredential") == 1
+
+
+def test_other_add_errors_are_not_read_back(no_wait) -> None:
+    lock = ScriptedLockUsers("020104", [codes()])
     with pytest.raises(HomeAssistantError, match="020104"):
-        asyncio.run(call)
-    assert [p["command"] for p in lock.sent] == ["addTemporaryCredential"]
+        asyncio.run(add_range(lock))
+    assert commands(lock) == ["getTemporaryCredentials", "addTemporaryCredential"]
 
 
-
-def pin_credentials(*pins: str) -> dict:
-    import base64
-
-    return {"credentials": [
-        {"id": 16 + n, "cipher": {"type": "Password", "secret": base64.b64encode(pin.encode()).decode()}}
-        for n, pin in enumerate(pins)
+def pins(*entries: tuple[int, str]) -> dict:
+    return {"command": "getUserCredentials", "credentials": [
+        {"id": cid, "cipher": {"type": "Password", "secret": secret(pin)},
+         "effectivePeriod": {"type": "disable", "value": []},
+         "effectiveStartTime": "0:0", "effectiveEndTime": "0:0", "effectiveTimes": 0}
+        for cid, pin in entries
     ]}
 
 
-
-def test_unconfirmed_pin_add_succeeds_when_the_pin_reads_back(monkeypatch) -> None:
+def test_unconfirmed_pin_add_succeeds_when_a_new_pin_reads_back(no_wait) -> None:
     """Captured: addUserCredential answered 000201, yet the PIN was stored (id 17)."""
-    monkeypatch.setattr("custom_components.yolocal.lock_users.ADD_CHECK_DELAY", 0)
-    lock = ScriptedLockUsers("000201", [pin_credentials("111111", "482913")])
+    lock = ScriptedLockUsers("000201", [pins((16, "111111")), pins((16, "111111"), (17, "482913"))])
     result = asyncio.run(lock.async_add_pin(user_id=3, pin="482913"))
-    assert [p["command"] for p in lock.sent] == ["addUserCredential", "getUserCredentials"]
-    assert lock.sent[1]["userId"] == 3
+    assert commands(lock) == ["getUserCredentials", "addUserCredential", "getUserCredentials"]
     assert [c["id"] for c in result["credentials"]] == [16, 17]
     assert "482913" not in repr(result)
 
 
+def test_unconfirmed_pin_add_needs_its_daily_hours(no_wait) -> None:
+    stored = pins((16, "111111"), (17, "482913"))  # stored all day
+    lock = ScriptedLockUsers("000201", [pins((16, "111111"))] + [stored] * 9)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(lock.async_add_pin(user_id=3, pin="482913", daily_start="08:00:00", daily_end="17:00:00"))
 
-def test_unconfirmed_pin_add_fails_when_the_pin_is_missing(monkeypatch) -> None:
-    monkeypatch.setattr("custom_components.yolocal.lock_users.ADD_CHECK_DELAY", 0)
-    lock = ScriptedLockUsers("000201", [pin_credentials("111111")] * 3)
-    with pytest.raises(HomeAssistantError, match="000201"):
+
+def test_existing_pin_with_the_same_digits_is_not_taken_for_the_new_one(no_wait) -> None:
+    same = pins((16, "482913"))
+    lock = ScriptedLockUsers("000201", [same] + [same] * 9)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
         asyncio.run(lock.async_add_pin(user_id=3, pin="482913"))
-    assert len(lock.sent) == 4
 
+
+def test_pin_uses_option_is_gone() -> None:
+    lock = RecordingLockUsers()
+    with pytest.raises(TypeError):
+        asyncio.run(lock.async_add_pin(user_id=1, pin="2468", uses=1))
+    asyncio.run(lock.async_add_pin(user_id=1, pin="2468"))
+    assert lock.sent[0]["effectiveTimes"] == 0
