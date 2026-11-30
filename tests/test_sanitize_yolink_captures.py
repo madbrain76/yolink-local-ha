@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-from sanitize_yolink_captures import sanitize_captures
+from sanitize_yolink_captures import sanitize_captures, sanitize_value
 
 
 def test_sanitize_batch_keeps_links_and_redacts_private_fields(tmp_path: Path) -> None:
@@ -84,3 +84,49 @@ def test_sanitize_invalid_batch_does_not_create_output(tmp_path: Path) -> None:
     with pytest.raises(json.JSONDecodeError):
         sanitize_captures(source, output)
     assert not output.exists()
+
+
+def test_capture_sanitizer_redacts_tokens_and_aliases_identifiers() -> None:
+    """Capture artifacts should not persist hub secrets or device identifiers."""
+    sanitized = sanitize_value(
+        {
+            "host": "hub.local",
+            "net_id": "net-123",
+            "request": {
+                "targetDevice": "real-device-id",
+                "token": "device-token",
+            },
+            "response": {
+                "data": {
+                    "devices": [
+                        {
+                            "deviceId": "real-device-id",
+                            "name": "Kitchen Sensor",
+                            "appEui": "0000008003000000",
+                            "token": "device-list-token",
+                        }
+                    ]
+                }
+            },
+            "topic": "ylsubnet/net-123/real-device-id/report",
+        },
+        device_aliases={
+            "real-device-id": "THSensor-1",
+            "Kitchen Sensor": "THSensor-1",
+        },
+        host="hub.local",
+        net_id="net-123",
+    )
+
+    assert sanitized["host"] == "REDACTED_HOST"
+    assert sanitized["net_id"] == "REDACTED_NET_ID"
+    assert sanitized["request"] == {
+        "targetDevice": "THSensor-1",
+        "token": "REDACTED",
+    }
+    device = sanitized["response"]["data"]["devices"][0]
+    assert device["deviceId"] == "THSensor-1"
+    assert device["name"] == "THSensor-1"
+    assert device["appEui"] == "REDACTED"
+    assert device["token"] == "REDACTED"
+    assert sanitized["topic"] == "ylsubnet/REDACTED_NET_ID/THSensor-1/report"
