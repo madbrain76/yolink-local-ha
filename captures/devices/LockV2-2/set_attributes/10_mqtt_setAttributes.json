@@ -1,0 +1,25 @@
+{
+  "mqtt_payload": {
+    "data": {
+      "attributes": {
+        "autoLock": 0,
+        "enableSetButton": true,
+        "openRemind": 0,
+        "rlSet": "left",
+        "soundLevel": 1
+      },
+      "loraInfo": {
+        "devNetType": "D",
+        "gatewayId": "REDACTED",
+        "gateways": 1,
+        "signal": -64
+      }
+    },
+    "deviceId": "LockV2-2",
+    "event": "LockV2.setAttributes",
+    "msgid": "1796070293445",
+    "time": 1796070293453
+  },
+  "received_at": 1796070293.461292,
+  "topic": "ylsubnet/REDACTED_NET_ID/LockV2-2/report"
+}

@@ -1,0 +1,37 @@
+{
+  "request": {
+    "method": "LockV2.setAttributes",
+    "params": {
+      "soundLevel": 2
+    },
+    "targetDevice": "LockV2-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "attributes": {
+        "autoLock": 0,
+        "enableSetButton": true,
+        "openRemind": 0,
+        "rlSet": "left",
+        "soundLevel": 2
+      },
+      "loraInfo": {
+        "devNetType": "D",
+        "gatewayId": "REDACTED",
+        "gateways": 1,
+        "location": {
+          "altitude": 0,
+          "latitude": 0,
+          "longitude": 0
+        },
+        "signal": -67
+      }
+    },
+    "desc": "Success",
+    "method": "LockV2.setAttributes",
+    "msgid": 1796070291383,
+    "time": 1796070291383
+  }
+}
