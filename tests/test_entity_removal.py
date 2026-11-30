@@ -19,6 +19,9 @@ from custom_components.yolocal.sensor import (
     _sensor_discovery_needed,
     build_sensor_entities,
 )
+from custom_components.yolocal.sensor import (
+    async_setup_entry as async_setup_sensor_entry,
+)
 
 
 def test_registry_removal_tears_down_that_devices_entities(monkeypatch) -> None:
@@ -85,6 +88,56 @@ class _RecordingFakeRecorder:
 
     def async_clear_statistics(self, statistic_ids) -> None:
         self.cleared.append(list(statistic_ids))
+
+
+def test_sensor_setup_with_empty_inventory_does_not_clear_statistics() -> None:
+    """An empty inventory still lets the sensor platform set up."""
+    coordinator = make_coordinator()
+    recorder = _RecordingFakeRecorder()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}, "recorder_instance": recorder}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    added: list[YoLocalEntity] = []
+
+    asyncio.run(async_setup_sensor_entry(hass, entry, added.extend))
+
+    assert not added
+    assert not recorder.cleared
+
+
+def test_sensor_setup_clears_statistics_for_all_retired_battery_rows() -> None:
+    """All retired battery rows are cleaned up without deleting a supported row."""
+    coordinator = make_coordinator()
+    recorder = _RecordingFakeRecorder()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}, "recorder_instance": recorder}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    registry = er.async_get(hass)
+
+    for label in ("outlet_1", "outlet_2", "battery_device"):
+        is_battery_device = label == "battery_device"
+        device = make_device(
+            device_id=make_device_id(label),
+            device_type="THSensor" if is_battery_device else "Outlet",
+            model="YS8015-UC" if is_battery_device else "YS6614-UC",
+        )
+        coordinator._devices[device.device_id] = device
+        if is_battery_device:
+            coordinator._battery_device_ids.add(device.device_id)
+        entity_id = f"sensor.{label}_battery"
+        registry.entities[entity_id] = SimpleNamespace(
+            entity_id=entity_id,
+            unique_id=f"{device.device_id}_battery",
+            platform=DOMAIN,
+            config_entry_id="entry",
+        )
+
+    asyncio.run(async_setup_sensor_entry(hass, entry, lambda _entities: None))
+
+    retired = ["sensor.outlet_1_battery", "sensor.outlet_2_battery"]
+    assert all(entity_id not in registry.entities for entity_id in retired)
+    assert "sensor.battery_device_battery" in registry.entities
+    assert recorder.cleared == [retired]
 
 
 def test_retired_battery_row_also_clears_statistics() -> None:

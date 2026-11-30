@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 import custom_components.yolocal as yolocal_module
 import custom_components.yolocal.config_flow as config_flow_module
-from custom_components.yolocal import _configured_hosts
+from custom_components.yolocal.hub_config import configured_hosts
 
 
 class FakeClosableSession:
@@ -18,13 +20,19 @@ class FakeClosableSession:
         return
 
 
-def test_configured_hosts_uses_entry_data_secondary_host() -> None:
-    """Setup should use the secondary host stored in entry data."""
-    entry = SimpleNamespace(
-        data={"hub_ip": "primary.local", "secondary_hub_ip": "secondary.local"},
-    )
-
-    assert _configured_hosts(entry) == ["primary.local", "secondary.local"]
+@pytest.mark.parametrize(
+    ("secondary_data", "expected"),
+    [
+        ({}, ["primary.local"]),
+        ({"secondary_hub_ip": ""}, ["primary.local"]),
+        ({"secondary_hub_ip": "secondary.local"}, ["primary.local", "secondary.local"]),
+    ],
+)
+def test_configured_hosts_keeps_primary_first(
+    secondary_data: dict[str, str], expected: list[str]
+) -> None:
+    """Setup and reconfigure use the same order and omit an empty secondary."""
+    assert configured_hosts({"hub_ip": "primary.local", **secondary_data}) == expected
 
 
 def test_config_flow_entry_title_lists_configured_hosts(monkeypatch) -> None:

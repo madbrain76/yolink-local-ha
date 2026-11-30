@@ -131,9 +131,9 @@ def _retire_orphan_entities(
         rows = list(er.async_entries_for_config_entry(registry, entry.entry_id))
     else:
         rows = list(getattr(registry, "entities", {}).values())
+    removed: list[str] = []
     for device in coordinator.devices.values():
         wanted = {entity.unique_id for entity in build_entities(coordinator, device)}
-        removed: list[str] = []
         for row in rows:
             unique_id = getattr(row, "unique_id", None)
             if not unique_id or unique_id in wanted:
