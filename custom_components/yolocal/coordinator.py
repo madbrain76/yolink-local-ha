@@ -210,22 +210,55 @@ def _attributes_match(state: dict[str, Any], requested: dict[str, Any]) -> bool:
 
 
 LOCK_STATE_FIELDS = ("lock", "door")
+# A field mark: when its newest value was received (monotonic) and, for MQTT,
+# the hub's send time. Settings confirmed over HTTP carry the local clock.
+FieldMark = tuple[float, datetime | None]
 
 
-def _has_lock_fields(state: dict[str, Any]) -> bool:
-    nested = state.get("state")
-    return isinstance(nested, dict) and any(field in nested for field in LOCK_STATE_FIELDS)
-
-
-def _without_lock_fields(state: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of a LockV2 state without its lock and door values."""
+def _lock_field_paths(state: dict[str, Any]) -> set[str]:
+    """The LockV2 fields a payload reports: lock, door and each setting."""
     nested = state.get("state")
     if not isinstance(nested, dict):
-        return state
-    return {
-        **state,
-        "state": {key: value for key, value in nested.items() if key not in LOCK_STATE_FIELDS},
-    }
+        return set()
+    paths = {field for field in LOCK_STATE_FIELDS if field in nested}
+    attributes = nested.get("attributes")
+    if isinstance(attributes, dict):
+        paths.update(f"attributes.{key}" for key in attributes)
+    return paths
+
+
+def _keep_current_fields(
+    incoming: dict[str, Any], current: dict[str, Any], paths: set[str]
+) -> dict[str, Any]:
+    """Return incoming with the given fields left at their cached values.
+
+    lock/door are removed (the merge keeps the cached ones). The nested merge
+    replaces attributes as a whole, so a stale setting is reset to its cached
+    value, or dropped when there is none.
+    """
+    nested = incoming.get("state")
+    if not paths or not isinstance(nested, dict):
+        return incoming
+    nested = dict(nested)
+    current_nested = current.get("state") if isinstance(current.get("state"), dict) else {}
+    current_attributes = current_nested.get("attributes")
+    if not isinstance(current_attributes, dict):
+        current_attributes = {}
+    attributes = dict(nested.get("attributes") or {})
+    for path in paths:
+        if path.startswith("attributes."):
+            key = path.split(".", 1)[1]
+            if key in current_attributes:
+                attributes[key] = current_attributes[key]
+            else:
+                attributes.pop(key, None)
+        else:
+            nested.pop(path, None)
+    if attributes:
+        nested["attributes"] = attributes
+    else:
+        nested.pop("attributes", None)
+    return {**incoming, "state": nested}
 
 
 def _with_attributes(state: dict[str, Any], confirmed: dict[str, Any]) -> dict[str, Any]:
@@ -289,7 +322,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # LockV2 reads (getState over HTTP or MQTT) carry no report time, so
         # the latest MQTT operation event that reported the lock or door is
         # remembered: local receipt time, and hub send time when present.
-        self._lock_marks: dict[str, tuple[float, datetime | None]] = {}
+        self._field_marks: dict[str, dict[str, FieldMark]] = {}
         self._settings_locks: dict[str, asyncio.Lock] = {}
         self._contact_events: dict[str, str] = {}
         self._contacts: dict[str, dict[str, str]] = {}
@@ -697,23 +730,37 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         return unsubscribe
 
+    def _mark_fields(
+        self, device_id: str, paths: set[str], hub_time: datetime | None
+    ) -> None:
+        marks = self._field_marks.setdefault(device_id, {})
+        received = monotonic()
+        for path in paths:
+            marks[path] = (received, hub_time)
+
     def _drop_superseded_lock_fields(
         self, device: Device, incoming: dict[str, Any], read_started: float
     ) -> dict[str, Any]:
-        """Keep an MQTT-reported lock/door state that is newer than an HTTP read.
+        """Keep LockV2 fields that changed after an HTTP read was sent.
 
-        A read sent before a lock operation can answer after the operation's
-        MQTT event and still report the old lock state.
+        Each of lock, door and every setting is checked on its own, so a read
+        that predates a lock-only event still applies its door reading.
         """
-        if device.device_type != LOCK_V2_DEVICE_TYPE or not _has_lock_fields(incoming):
+        if device.device_type != LOCK_V2_DEVICE_TYPE:
             return incoming
-        mark = self._lock_marks.get(device.device_id)
-        if mark is not None and mark[0] > read_started:
+        marks = self._field_marks.get(device.device_id, {})
+        stale = {
+            path
+            for path in _lock_field_paths(incoming)
+            if path in marks and marks[path][0] > read_started
+        }
+        if stale:
             _LOGGER.debug(
-                "Keeping newer MQTT lock state for %s over an older read", device.name
+                "Keeping newer %s for %s over an older read", sorted(stale), device.name
             )
-            return _without_lock_fields(incoming)
-        return incoming
+        return _keep_current_fields(
+            incoming, self._states.get(device.device_id, {}), stale
+        )
 
     def applying_device_event(self, device_id: str) -> tuple[str, dict[str, Any]] | None:
         """Return the MQTT event behind the state update now being published.
@@ -1247,27 +1294,22 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         ):
             _LOGGER.debug("Ignoring older MQTT report for %s", device_id)
             return
-        stale_read = False
-        if device.device_type == LOCK_V2_DEVICE_TYPE and _has_lock_fields(normalized_event):
-            hub_time = self._mqtt_event_timestamp(event)
-            if event.event.endswith(".getState"):
-                # A read reply: older than the latest operation event if the
-                # hub sent it earlier. Its lock/door values are then dropped,
-                # and it isn't passed on as an event.
-                mark = self._lock_marks.get(device_id)
-                if mark is not None and mark[1] is not None and hub_time is not None:
-                    stale_read = hub_time < mark[1]
-                if stale_read:
-                    _LOGGER.debug("Ignoring lock state from an older getState for %s", device_id)
-                    normalized_event = _without_lock_fields(normalized_event)
-            else:
-                self._lock_marks[device_id] = (monotonic(), hub_time)
+        stale_fields: set[str] = set()
+        cached_read = False
+        if device.device_type == LOCK_V2_DEVICE_TYPE:
+            normalized_event, stale_fields, cached_read = self._order_lock_event(
+                device, event, normalized_event
+            )
         merged = self._merge_state_payload(
             self._states.get(device_id, {}),
             normalized_event,
         )
         prior = self._states.get(device_id, {})
-        if self._record_report_contact(device_id, normalized_event):
+        if cached_read:
+            # A getState reply repeats the hub's cache: it is not radio contact
+            # and must not bring an offline lock back online.
+            pass
+        elif self._record_report_contact(device_id, normalized_event):
             merged["online"] = True
         elif "reportAt" not in normalized_event and "online" not in normalized_event:
             # The report topic is a device-event stream. For payloads without
@@ -1287,8 +1329,48 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._update_device_state(device_id, merged)
         finally:
             self._applying_events.pop(device_id, None)
-        if not stale_read:
+        if not stale_fields:
             self._dispatch_device_event(device, event.event, event_data)
+
+    def _order_lock_event(
+        self, device: Device, event: DeviceEvent, normalized: dict[str, Any]
+    ) -> tuple[dict[str, Any], set[str], bool]:
+        """Order a LockV2 MQTT event against newer values, field by field.
+
+        Returns the payload to merge, the fields it reported that were older
+        than the cached ones, and whether it is a cached getState reply. An
+        event with stale fields is not passed on to listeners (Activity).
+        """
+        cached_read = event.event.endswith(".getState")
+        if cached_read:
+            normalized = {
+                key: value
+                for key, value in normalized.items()
+                if key not in ("online", "lastReportedAt")
+            }
+        paths = _lock_field_paths(normalized)
+        if not paths:
+            return normalized, set(), cached_read
+        hub_time = self._mqtt_event_timestamp(event)
+        marks = self._field_marks.get(device.device_id, {})
+        stale = {
+            path
+            for path in paths
+            if hub_time is not None
+            and path in marks
+            and marks[path][1] is not None
+            and hub_time < marks[path][1]
+        }
+        if stale:
+            _LOGGER.debug(
+                "Ignoring older %s from %s for %s", sorted(stale), event.event, device.name
+            )
+            normalized = _keep_current_fields(
+                normalized, self._states.get(device.device_id, {}), stale
+            )
+        if not cached_read:
+            self._mark_fields(device.device_id, paths - stale, hub_time)
+        return normalized, stale, cached_read
 
     def _on_thsensor_data_record(self, event: DeviceEvent) -> None:
         """Apply recorded measurements without confusing sample and receipt times."""
@@ -1836,15 +1918,29 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         for device_id in removed_ids:
             self._states.pop(device_id, None)
             self._logged_stale_offline_reports.pop(device_id, None)
+            self._field_marks.pop(device_id, None)
             self._remove_device_from_registry(device_id)
 
         for device in added_devices:
+            # The device is already known, so MQTT updates can arrive while
+            # this read is pending; neither a failed nor an older read erases
+            # them.
+            read_started = monotonic()
             try:
                 state = await self._client.get_state(device)
-                self._states[device.device_id] = self._normalize_http_state(state, device)
             except Exception:
                 _LOGGER.warning("Failed to get initial state for %s", device.name)
-                self._states[device.device_id] = {}
+                self._states.setdefault(device.device_id, {})
+                continue
+            initial = self._normalize_http_state(state, device)
+            current = self._states.get(device.device_id)
+            if not current:
+                self._states[device.device_id] = initial
+                continue
+            initial = self._drop_superseded_lock_fields(device, initial, read_started)
+            if self._is_older_report(current, initial):
+                continue
+            self._states[device.device_id] = self._merge_state_payload(current, initial)
 
         for listener in list(self._device_registry_listeners):
             try:
@@ -2035,6 +2131,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     # Apply only the confirmed settings, to the state as it is
                     # now. The rest of the reply (lock, door) may be older than
                     # an MQTT update that arrived while the read was pending.
+                    # A read or MQTT report sent before this confirmation must
+                    # not revert it.
+                    self._mark_fields(
+                        device_id,
+                        {f"attributes.{key}" for key in attributes},
+                        dt_util.utcnow(),
+                    )
                     self._update_device_state(
                         device_id, _with_attributes(self._states.get(device_id, {}), attributes)
                     )

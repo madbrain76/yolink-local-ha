@@ -709,3 +709,123 @@ def test_credential_progress_report_never_reaches_state_cache() -> None:
     assert coordinator._states[device.device_id] == {"state": {"lock": "locked"}}
     assert received == []
 
+
+
+def now_ms() -> int:
+    return int(datetime.now(UTC).timestamp() * 1000)
+
+
+def door_of(coordinator, device):
+    return coordinator.get_state(device.device_id)["state"]["door"]
+
+
+DOOR_OPEN = {"event": "LockV2.Report", "data": {"state": {"door": "open"}}}
+
+
+def test_http_read_keeps_newer_lock_but_applies_door() -> None:
+    """mqtt_0075 reports lock only; a read sent before it still sets the door."""
+    coordinator, device, mqtt = lock_harness()
+    mqtt(payload=DOOR_OPEN, hub_ms=now_ms() - 10_000)
+    started = coordinator_module.monotonic()
+    mqtt(UNLOCK_ALERT, hub_ms=now_ms())
+    read = {"online": True, "state": {"lock": "locked", "door": "closed"}}
+    kept = coordinator._drop_superseded_lock_fields(device, read, started)
+    assert kept["state"] == {"door": "closed"}
+
+
+def test_mqtt_read_keeps_newer_lock_but_applies_door() -> None:
+    coordinator, device, mqtt = lock_harness()
+    t = now_ms()
+    mqtt(payload=DOOR_OPEN, hub_ms=t - 10_000)
+    mqtt(UNLOCK_ALERT, hub_ms=t)
+    mqtt(payload=LOCKED_READ, hub_ms=t - 3_000)
+    assert lock_of(coordinator, device) == "unlocked"
+    assert door_of(coordinator, device) == "closed"
+
+
+def discovering(coordinator, device, mqtt, *, fail=False, during=None):
+    async def get_devices():
+        return [device]
+
+    async def get_state(_device):
+        if during:
+            during()
+        if fail:
+            raise ApiError("000201", "Cannot connect to the device")
+        return {"online": True, "state": {"lock": "locked", "door": "closed"}}
+
+    coordinator._devices = {}
+    coordinator._states = {}
+    coordinator._client = SimpleNamespace(get_devices=get_devices, get_state=get_state, host="127.0.0.1")
+    coordinator.async_set_updated_data = lambda _data: None
+    return asyncio.run(coordinator._async_refresh_devices())
+
+
+def test_discovery_read_keeps_an_mqtt_update_received_while_pending() -> None:
+    coordinator, device, mqtt = lock_harness()
+    assert discovering(coordinator, device, mqtt, during=lambda: mqtt(UNLOCK_ALERT, hub_ms=now_ms()))
+    assert lock_of(coordinator, device) == "unlocked"
+    assert door_of(coordinator, device) == "closed"
+
+
+def test_failed_discovery_read_keeps_an_mqtt_update() -> None:
+    coordinator, device, mqtt = lock_harness()
+    assert discovering(coordinator, device, mqtt, fail=True, during=lambda: mqtt(UNLOCK_ALERT, hub_ms=now_ms()))
+    assert lock_of(coordinator, device) == "unlocked"
+
+
+def test_discovery_read_without_mqtt_is_used() -> None:
+    coordinator, device, mqtt = lock_harness()
+    assert discovering(coordinator, device, mqtt)
+    assert lock_of(coordinator, device) == "locked"
+
+
+def test_confirmed_setting_survives_older_poll_and_mqtt_read() -> None:
+    coordinator, device, mqtt = lock_harness()
+    started = coordinator_module.monotonic()
+    before = now_ms()
+    coordinator._mark_fields(device.device_id, {"attributes.autoLock"}, datetime.now(UTC))
+    coordinator._states[device.device_id]["state"]["attributes"] = {"autoLock": 60, "soundLevel": 1}
+    read = {"state": {"lock": "locked", "attributes": {"autoLock": 30, "soundLevel": 2}}}
+    kept = coordinator._drop_superseded_lock_fields(device, read, started)
+    assert kept["state"]["attributes"] == {"autoLock": 60, "soundLevel": 2}
+    old = {"event": "LockV2.getState", "data": {"state": {"attributes": {"autoLock": 30, "soundLevel": 1}}}}
+    mqtt(payload=old, hub_ms=before - 1_000)
+    assert coordinator.get_state(device.device_id)["state"]["attributes"]["autoLock"] == 60
+    # A read sent after the confirmation applies.
+    later = coordinator._drop_superseded_lock_fields(device, read, coordinator_module.monotonic())
+    assert later["state"]["attributes"]["autoLock"] == 30
+
+
+def test_older_operation_alert_neither_rolls_back_nor_reaches_listeners() -> None:
+    coordinator, device, mqtt = lock_harness()
+    seen: list[str] = []
+    coordinator.register_device_event_listener(device.device_id, lambda name, _data: seen.append(name))
+    t = now_ms()
+    mqtt(UNLOCK_ALERT, hub_ms=t)
+    mqtt("mqtt_0071.json", hub_ms=t + 5_000)  # locked
+    mqtt(UNLOCK_ALERT, hub_ms=t + 2_000)  # delivered late
+    assert lock_of(coordinator, device) == "locked"
+    assert len(seen) == 2
+
+
+def test_cached_get_state_is_not_contact_and_keeps_a_lock_offline() -> None:
+    coordinator, device, mqtt = lock_harness()
+    coordinator._states[device.device_id]["online"] = False
+    contact = coordinator._states[device.device_id].get("lastContactAt")
+    read = {"event": "LockV2.getState", "data": {"online": True, "state": {"lock": "locked"}}}
+    mqtt(payload=read, hub_ms=now_ms())
+    state = coordinator.get_state(device.device_id)
+    assert state["online"] is False
+    assert state.get("lastContactAt") == contact
+    mqtt(UNLOCK_ALERT, hub_ms=now_ms())  # a live report is contact
+    assert coordinator.get_state(device.device_id)["online"] is True
+
+
+def test_settings_report_repeating_the_last_alert_fires_nothing() -> None:
+    """Captured: LockV2.Report after setAttributes repeats an old UnLockFailed alert."""
+    fired, mqtt, _poll = activity_harness()
+    report = lock_v2_capture("LockV2-2", "set_attributes/08_mqtt_Report.json")
+    assert report["data"]["alert"]["type"] == "UnLockFailed"
+    mqtt(payload={"event": report["event"], "data": report["data"]})
+    assert fired == []
