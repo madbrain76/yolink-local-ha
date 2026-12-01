@@ -873,10 +873,19 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 )
                 self._record_th_measurements(device_id, merged)
                 self._record_report_contact(device_id, merged)
+                lock_read = device is not None and device.device_type == LOCK_V2_DEVICE_TYPE
+                if lock_read:
+                    # A LockV2 getState reply carries no reportAt or online flag,
+                    # and the hub answers 000201 when it can't reach the lock, so
+                    # a successful HTTP read is contact. (MQTT copies of getState
+                    # replies are not; see _order_lock_event.)
+                    self._record_contact(device_id, dt_util.utcnow(), "getState")
                 merged = self._apply_contact_record(device_id, merged)
                 refreshed_states[device_id] = self._battery_liveness_state(
                     device_id, merged, current_state
                 )
+                if lock_read:
+                    refreshed_states[device_id] = {**refreshed_states[device_id], "online": True}
                 if (
                     incoming_state.get("online") is False
                     and current_state.get("online", True)

@@ -829,3 +829,34 @@ def test_settings_report_repeating_the_last_alert_fires_nothing() -> None:
     assert report["data"]["alert"]["type"] == "UnLockFailed"
     mqtt(payload={"event": report["event"], "data": report["data"]})
     assert fired == []
+
+
+def test_lock_marked_offline_by_000201_comes_back_on_a_successful_poll() -> None:
+    """Seen on a live install: after one 000201 a lock stayed unavailable.
+
+    A LockV2 getState reply has no reportAt or online flag, so nothing but a
+    lock event counted as contact. A successful HTTP read now does; an MQTT
+    copy of a getState reply still does not.
+    """
+    coordinator, device, mqtt = lock_harness()
+    coordinator._contacts[device.device_id] = {
+        "at": datetime.now(UTC).isoformat(), "source": "mqtt_event"
+    }
+    replies: list = [None]  # None: the hub answered 000201
+
+    async def get_state(_device):
+        return replies.pop(0)
+
+    coordinator._async_get_state_with_retry = get_state
+    asyncio.run(coordinator._async_update_data())
+    assert coordinator.get_state(device.device_id)["online"] is False
+
+    read = {"event": "LockV2.getState", "data": {"state": {"lock": "locked"}, "battery": 4}}
+    mqtt(payload=read, hub_ms=now_ms())
+    assert coordinator.get_state(device.device_id)["online"] is False
+
+    replies.append({"state": {"lock": "locked", "door": "closed"}, "battery": 4})
+    asyncio.run(coordinator._async_update_data())
+    state = coordinator.get_state(device.device_id)
+    assert state["online"] is True
+    assert state["lastContactSource"] == "getState"
