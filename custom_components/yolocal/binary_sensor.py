@@ -83,9 +83,16 @@ async def async_setup_entry(
         elif device.device_type == "MotionSensor":
             entities.append(YoLocalMotionLEDSensor(coordinator, device))
         elif device.device_type == LOCK_V2_DEVICE_TYPE:
-            # Only locks with a built-in door sensor report `door`.
+            # Only locks with a built-in door sensor report `door`. The
+            # YS7616-UC has none: its getState carries no `door`, yet an
+            # occasional MQTT getState reply says "open" (captured LockV2-1
+            # mqtt_0013), which would leave a door entity stuck at open.
             nested = coordinator.get_state(device.device_id).get("state")
-            if isinstance(nested, dict) and "door" in nested:
+            if (
+                device.model not in LOCKS_WITHOUT_DOOR_SENSOR
+                and isinstance(nested, dict)
+                and "door" in nested
+            ):
                 entities.append(YoLocalLockDoorSensor(coordinator, device))
         elif device.device_type == "WaterMeterController":
             entities.append(YoLocalWaterFlowSensor(coordinator, device))
@@ -269,6 +276,9 @@ class YoLocalMotionLEDSensor(YoLocalEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         """Return True if LED alarm is enabled."""
         return self.state_value("ledAlarm")
+
+
+LOCKS_WITHOUT_DOOR_SENSOR = frozenset({"YS7616-UC"})
 
 
 class YoLocalLockDoorSensor(YoLocalEntity, BinarySensorEntity):

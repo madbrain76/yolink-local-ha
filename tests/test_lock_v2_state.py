@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -840,7 +840,7 @@ def test_lock_marked_offline_by_000201_comes_back_on_a_successful_poll() -> None
     """
     coordinator, device, mqtt = lock_harness()
     coordinator._contacts[device.device_id] = {
-        "at": datetime.now(UTC).isoformat(), "source": "mqtt_event"
+        "at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(), "source": "mqtt_event"
     }
     replies: list = [None]  # None: the hub answered 000201
 
@@ -860,3 +860,43 @@ def test_lock_marked_offline_by_000201_comes_back_on_a_successful_poll() -> None
     state = coordinator.get_state(device.device_id)
     assert state["online"] is True
     assert state["lastContactSource"] == "getState"
+
+
+def test_recently_heard_lock_stays_available_through_a_000201_poll() -> None:
+    """Live install: locks miss about one 5-minute poll in several with 000201."""
+    coordinator, device, _mqtt = lock_harness()
+    coordinator._states[device.device_id]["online"] = True
+
+    async def unreachable(_device):
+        return None
+
+    coordinator._async_get_state_with_retry = unreachable
+    coordinator._contacts[device.device_id] = {
+        "at": (datetime.now(UTC) - timedelta(minutes=10)).isoformat(), "source": "getState"
+    }
+    asyncio.run(coordinator._async_update_data())
+    assert coordinator.get_state(device.device_id)["online"] is True
+
+    coordinator._contacts[device.device_id] = {
+        "at": (datetime.now(UTC) - timedelta(minutes=31)).isoformat(), "source": "getState"
+    }
+    asyncio.run(coordinator._async_update_data())
+    assert coordinator.get_state(device.device_id)["online"] is False
+
+
+@pytest.mark.parametrize(("model", "expected"), [("YS7618-UC", True), ("YS7616-UC", False)])
+def test_door_entity_only_for_locks_with_a_door_sensor(model, expected) -> None:
+    """YS7616-UC has no door sensor; a stray MQTT door=open must not create one."""
+    from homeassistant.config_entries import ConfigEntry
+
+    from custom_components.yolocal.binary_sensor import async_setup_entry
+    from custom_components.yolocal.const import DOMAIN
+
+    coordinator = make_coordinator()
+    device = make_device(device_id="LockV2-x", device_type="LockV2", model=model)
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {"online": True, "state": {"lock": "locked", "door": "open"}}
+    coordinator.hass.data = {DOMAIN: {"entry": coordinator}}
+    added: list = []
+    asyncio.run(async_setup_entry(coordinator.hass, ConfigEntry(), added.extend))
+    assert any(entity.unique_id == "LockV2-x_door" for entity in added) is expected

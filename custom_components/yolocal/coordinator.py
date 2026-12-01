@@ -53,6 +53,10 @@ DEVICE_BUSY = "020104"
 SETTINGS_READBACK_ATTEMPTS = 5
 SETTINGS_READBACK_DELAY = 1.0
 STALE_REPORT_AGE = timedelta(hours=12)
+# A LockV2 answers getState with 000201 whenever it is busy or between radio
+# windows, often for one 5-minute poll in several. A lock heard from this
+# recently stays available through such a poll.
+LOCK_OFFLINE_GRACE = timedelta(minutes=30)
 MQTT_EVENT_MAX_DELAY = timedelta(minutes=30)
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
 DEVICE_DISCOVERY_MIN_SPACING = timedelta(seconds=10)
@@ -832,6 +836,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         for device_id, incoming_state, unreachable, authoritative in results:
             current_state = refreshed_states.get(device_id, {})
             if unreachable:
+                if self._lock_heard_recently(device_id):
+                    _LOGGER.debug(
+                        "Keeping %s available through getState 000201; contact is recent",
+                        device_id,
+                    )
+                    continue
                 refreshed_states[device_id] = self._mark_unreachable(
                     device_id,
                     current_state,
@@ -1598,6 +1608,15 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 normalized_state, _parse_timestamp(normalized_state.get("reportAt"))
             )
         return normalized_state
+
+    def _lock_heard_recently(self, device_id: str) -> bool:
+        """Whether a LockV2 has had device contact within LOCK_OFFLINE_GRACE."""
+        device = self._devices.get(device_id)
+        if device is None or device.device_type != LOCK_V2_DEVICE_TYPE:
+            return False
+        record = self._contacts.get(device_id)
+        last = _parse_timestamp(record.get("at")) if record else None
+        return last is not None and dt_util.utcnow() - last < LOCK_OFFLINE_GRACE
 
     def _mark_unreachable(
         self,
