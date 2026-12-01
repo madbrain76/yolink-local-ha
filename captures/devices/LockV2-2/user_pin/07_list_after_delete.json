@@ -1,0 +1,40 @@
+{
+  "request": {
+    "method": "LockV2.userManagement",
+    "params": {
+      "command": "getUserCredentials",
+      "userId": 3
+    },
+    "targetDevice": "LockV2-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "command": "getUserCredentials",
+      "credentials": [
+        {
+          "cipher": {
+            "secret": "REDACTED",
+            "type": "Password"
+          },
+          "effectiveEndTime": "0:0",
+          "effectivePeriod": {
+            "type": "disable",
+            "value": []
+          },
+          "effectiveStartTime": "0:0",
+          "effectiveTimes": 0,
+          "endAt": 1924963199000,
+          "id": 16,
+          "startAt": 946656000000
+        }
+      ],
+      "userId": 3
+    },
+    "desc": "Success",
+    "method": "LockV2.userManagement",
+    "msgid": 1795962919421,
+    "time": 1795962919421
+  }
+}
