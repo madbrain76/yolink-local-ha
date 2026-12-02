@@ -33,4 +33,3 @@ LOCK_V2_CAPTURES = Path(__file__).resolve().parents[1] / "captures/devices"
 def lock_v2_capture(label: str, filename: str) -> dict:
     """Return the MQTT payload of a saved LockV2 capture."""
     return json.loads((LOCK_V2_CAPTURES / label / filename).read_text())["mqtt_payload"]
-

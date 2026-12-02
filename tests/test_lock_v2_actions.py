@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, time, timedelta
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import target as target_stub
 from lock_v2_helpers import (
+    LOCK_V2_CAPTURES,
     make_lock_v2,
 )
 
@@ -59,11 +61,11 @@ class RecordingLockUsers(LockUserManagementMixin):
         self.sent: list[dict] = []
         self.reads: list[dict] = []
 
-        self.reply: dict = {}
+        self.reply: dict | None = None
 
         async def async_user_management(_device_id, params):
             (self.reads if params["command"].startswith("get") else self.sent).append(params)
-            return self.reply
+            return self.reply if self.reply is not None else {"command": params["command"]}
 
         self.coordinator = SimpleNamespace(async_user_management=async_user_management)
 
@@ -777,3 +779,94 @@ def test_pin_uses_option_is_gone() -> None:
         asyncio.run(lock.async_add_pin(user_id=1, pin="2468", uses=1))
     asyncio.run(lock.async_add_pin(user_id=1, pin="2468"))
     assert lock.sent[0]["effectiveTimes"] == 0
+
+
+@pytest.mark.parametrize("missing_or_invalid_id", [None, True, -1, "65"])
+def test_unconfirmed_add_requires_a_valid_new_id(no_wait, missing_or_invalid_id) -> None:
+    candidate = stored_code(missing_or_invalid_id, "482913")
+    if missing_or_invalid_id is None:
+        del candidate["id"]
+    lock = ScriptedLockUsers("000201", [codes()] + [codes(candidate)] * 12)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(add_range(lock))
+    assert commands(lock).count("addTemporaryCredential") == 1
+
+
+def test_unconfirmed_add_does_not_match_the_wrong_credential_type(no_wait) -> None:
+    candidate = stored_code(65, "482913")
+    candidate["cipher"]["type"] = "Card"
+    lock = ScriptedLockUsers("000201", [codes()] + [codes(candidate)] * 12)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(add_range(lock))
+
+
+def test_unconfirmed_add_requires_a_complete_baseline(no_wait) -> None:
+    old = stored_code(65, "482913")
+    incomplete = {key: value for key, value in old.items() if key != "id"}
+    lock = ScriptedLockUsers("000201", [codes(incomplete)] + [codes(old)] * 12)
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(add_range(lock))
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs", "command"),
+    [
+        ("async_delete_credential", {"user_id": 0, "credential_id": 0, "credential_type": "pin"}, "delUserCredential"),
+        ("async_delete_user", {"user_id": 0}, "delUser"),
+        ("async_delete_temporary_code", {"code_id": 0}, "delTemporaryCredential"),
+    ],
+)
+def test_credential_delete_requires_the_requested_acknowledgment(method, kwargs, command) -> None:
+    lock = RecordingLockUsers()
+    delete = getattr(lock, method)
+    for reply in ({}, {"command": "getUserList"}):
+        lock.reply = reply
+        with pytest.raises(HomeAssistantError, match="did not acknowledge"):
+            asyncio.run(delete(**kwargs))
+    lock.reply = {"command": command}
+    asyncio.run(delete(**kwargs))
+    assert [params["command"] for params in lock.sent] == [command] * 3
+
+
+def test_delete_pin_accepts_captured_acknowledgment() -> None:
+    path = LOCK_V2_CAPTURES / "LockV2-2/user_pin/05_delete_http_reply.json"
+    capture = json.loads(path.read_text())
+    request = capture["request"]["params"]
+    lock = RecordingLockUsers()
+    lock.reply = capture["response"]["data"]
+    asyncio.run(lock.async_delete_credential(request["userId"], request["credentialId"], "pin"))
+    assert lock.sent == [request]
+
+
+def test_overlapping_adds_do_not_confirm_the_same_new_slot(no_wait) -> None:
+    lock = RecordingLockUsers()
+
+    async def scenario():
+        first_add = asyncio.Event()
+        release_add = asyncio.Event()
+        have_code = False
+        commands_seen: list[str] = []
+
+        async def user_management(_device_id, params):
+            nonlocal have_code
+            commands_seen.append(params["command"])
+            if params["command"] == "getTemporaryCredentials":
+                return codes(stored_code(65, "482913")) if have_code else codes()
+            if not have_code:
+                first_add.set()
+                await release_add.wait()
+                have_code = True
+            raise ApiError("000201", "scripted", "LockV2.userManagement")
+
+        lock.coordinator.async_user_management = user_management
+        first = asyncio.create_task(add_range(lock))
+        await first_add.wait()
+        second = asyncio.create_task(add_range(lock))
+        await asyncio.sleep(0)
+        assert commands_seen == ["getTemporaryCredentials", "addTemporaryCredential"]
+        release_add.set()
+        await first
+        with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+            await second
+
+    asyncio.run(scenario())

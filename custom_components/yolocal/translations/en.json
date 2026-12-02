@@ -56,7 +56,7 @@
         },
         "include_codes": {
           "name": "Show full codes",
-          "description": "Return codes in full instead of masked (only the last two digits shown)."
+          "description": "Return full codes instead of hiding every digit."
         }
       }
     },
@@ -150,7 +150,7 @@
         },
         "include_codes": {
           "name": "Show full codes",
-          "description": "Return codes in full instead of masked (only the last two digits shown)."
+          "description": "Return full codes instead of hiding every digit."
         }
       }
     },

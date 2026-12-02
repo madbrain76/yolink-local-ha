@@ -13,6 +13,7 @@ import logging
 import re
 from datetime import datetime
 from datetime import time as dt_time
+from functools import cached_property
 from typing import Any
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -229,6 +230,11 @@ def _describe_credential(credential: dict[str, Any], include_codes: bool) -> dic
 class LockUserManagementMixin:
     """Entity actions for managing users, PINs and temporary codes."""
 
+    @cached_property
+    def _credential_add_lock(self) -> asyncio.Lock:
+        """Prevent two overlapping adds from confirming the same new credential."""
+        return asyncio.Lock()
+
     async def _user_management(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._device.device_type != LOCK_V2_DEVICE_TYPE:
             raise ServiceValidationError(
@@ -319,7 +325,7 @@ class LockUserManagementMixin:
             raise ServiceValidationError(
                 f"credential_type must be one of {sorted(CREDENTIAL_TYPES)}"
             )
-        await self._user_management(
+        await self._delete_with_acknowledgment(
             {
                 "command": "delUserCredential",
                 "userId": _validate_user_id(user_id),
@@ -329,9 +335,19 @@ class LockUserManagementMixin:
         )
 
     async def async_delete_user(self, user_id: int) -> None:
-        await self._user_management(
+        await self._delete_with_acknowledgment(
             {"command": "delUser", "userId": _validate_user_id(user_id)}
         )
+
+    async def _delete_with_acknowledgment(self, params: dict[str, Any]) -> None:
+        """Only report a deletion as successful when the hub acknowledges it."""
+        result = await self._user_management(params)
+        command = params["command"]
+        if result.get("command") != command:
+            raise HomeAssistantError(
+                f"{self._device.name} did not acknowledge {command}. "
+                "Check the lock before trying again."
+            )
 
     # --- temporary codes ---------------------------------------------------
 
@@ -440,13 +456,24 @@ class LockUserManagementMixin:
                     await asyncio.sleep(ADD_CHECK_DELAY)
                     continue
                 return None
-            credentials = result.get("credentials") if isinstance(result, dict) else None
-            if not isinstance(credentials, list):
+            if not isinstance(result, dict) or result.get("command") != read["command"]:
                 return None
-            return [c for c in credentials if isinstance(c, dict)]
+            credentials = result.get("credentials")
+            if not isinstance(credentials, list) or any(
+                not isinstance(c, dict) or type(c.get("id")) is not int or c["id"] < 0
+                for c in credentials
+            ):
+                return None
+            return credentials
         return None
 
     async def _add_confirmed(
+        self, params: dict[str, Any], read: dict[str, Any]
+    ) -> dict[str, Any]:
+        async with self._credential_add_lock:
+            return await self._add_with_readback(params, read)
+
+    async def _add_with_readback(
         self, params: dict[str, Any], read: dict[str, Any]
     ) -> dict[str, Any]:
         """Send an add. After a 000201 reply, succeed only if the lock stored it.
@@ -467,12 +494,12 @@ class LockUserManagementMixin:
             if not (isinstance(cause, ApiError) and cause.code == UNCONFIRMED_ADD):
                 raise
             if before is not None:
-                known = {c.get("id") for c in before}
+                known = {c["id"] for c in before}
                 for _attempt in range(ADD_CHECK_ATTEMPTS):
                     await asyncio.sleep(ADD_CHECK_DELAY)
                     after = await self._read_credentials(read)
                     if after is not None and any(
-                        c.get("id") not in known and _matches_request(c, params)
+                        c["id"] not in known and _matches_request(c, params)
                         for c in after
                     ):
                         _LOGGER.info(
@@ -489,7 +516,7 @@ class LockUserManagementMixin:
             ) from err
 
     async def async_delete_temporary_code(self, code_id: int) -> None:
-        await self._user_management(
+        await self._delete_with_acknowledgment(
             {"command": "delTemporaryCredential", "credentialId": _validate_id(code_id, "code_id")}
         )
 
@@ -519,6 +546,12 @@ def _matches_request(credential: dict[str, Any], sent: dict[str, Any]) -> bool:
     """
     cipher = credential.get("cipher")
     if not isinstance(cipher, dict) or cipher.get("secret") != sent["cipher"]["secret"]:
+        return False
+    requested_type = sent["cipher"]["type"].casefold()
+    stored_type = cipher.get("type")
+    # User PINs are written as Code; the hub can read them back as Password.
+    accepted_types = {"code", "password"} if requested_type == "code" else {requested_type}
+    if not isinstance(stored_type, str) or stored_type.casefold() not in accepted_types:
         return False
     for key in ("startAt", "endAt"):
         if key in sent:

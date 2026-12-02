@@ -813,10 +813,18 @@ def test_cached_get_state_is_not_contact_and_keeps_a_lock_offline() -> None:
     coordinator, device, mqtt = lock_harness()
     coordinator._states[device.device_id]["online"] = False
     contact = coordinator._states[device.device_id].get("lastContactAt")
-    read = {"event": "LockV2.getState", "data": {"online": True, "state": {"lock": "locked"}}}
+    read = {
+        "event": "LockV2.getState",
+        "data": {
+            "online": True,
+            "state": {"lock": "locked"},
+            "reportAt": datetime.now(UTC).isoformat(),
+        },
+    }
     mqtt(payload=read, hub_ms=now_ms())
     state = coordinator.get_state(device.device_id)
     assert state["online"] is False
+    assert "reportAt" not in state
     assert state.get("lastContactAt") == contact
     mqtt(UNLOCK_ALERT, hub_ms=now_ms())  # a live report is contact
     assert coordinator.get_state(device.device_id)["online"] is True
@@ -900,3 +908,130 @@ def test_door_entity_only_for_locks_with_a_door_sensor(model, expected) -> None:
     added: list = []
     asyncio.run(async_setup_entry(coordinator.hass, ConfigEntry(), added.extend))
     assert any(entity.unique_id == "LockV2-x_door" for entity in added) is expected
+
+
+def test_lock_read_cannot_be_rolled_back_by_an_older_alert() -> None:
+    coordinator, device, mqtt = lock_harness()
+    seen = []
+    coordinator.register_device_event_listener(device.device_id, lambda name, _data: seen.append(name))
+    now = now_ms()
+    mqtt("mqtt_0003.json", hub_ms=now)
+    assert lock_of(coordinator, device) == "unlocked"
+    mqtt("mqtt_0071.json", hub_ms=now - 1000)
+    assert lock_of(coordinator, device) == "unlocked"
+    assert "LockV2.Alert" not in seen
+
+
+def test_discovery_preserves_an_accepted_mqtt_read() -> None:
+    coordinator, device, mqtt = lock_harness()
+    assert discovering(coordinator, device, mqtt, during=lambda: mqtt("mqtt_0003.json", hub_ms=now_ms()))
+    assert lock_of(coordinator, device) == "unlocked"
+
+
+def test_older_poll_keeps_newer_command_readback_and_omitted_setting() -> None:
+    coordinator, device, _mqtt = lock_harness()
+    coordinator._states[device.device_id]["state"]["attributes"] = {"autoLock": 60}
+
+    async def scenario():
+        poll_started = asyncio.Event()
+        release_poll = asyncio.Event()
+
+        async def get_state(_device, **_kwargs):
+            if not poll_started.is_set():
+                poll_started.set()
+                await release_poll.wait()
+                return {"state": {"lock": "locked", "door": "closed"}, "attributes": {"soundLevel": 1}}
+            return {"state": {"lock": "unlocked", "door": "open"}}
+
+        async def command(_device, _params):
+            return {}
+
+        coordinator._async_get_state_with_retry = get_state
+        coordinator._async_send_command_with_transport_recovery = command
+        poll = asyncio.create_task(coordinator._async_update_data())
+        await poll_started.wait()
+        await coordinator.async_send_command(device.device_id, {"state": {"lock": "unlocked"}})
+        release_poll.set()
+        await poll
+
+    asyncio.run(scenario())
+    assert lock_of(coordinator, device) == "unlocked"
+    assert door_of(coordinator, device) == "open"
+    assert device_attributes(coordinator, device) == {"autoLock": 60, "soundLevel": 1}
+
+
+def test_stale_alert_does_not_replace_operator_or_extend_contact() -> None:
+    coordinator, device, mqtt = lock_harness()
+    lock = YoLocalLock(coordinator, device)
+    lock.async_write_ha_state = lambda: None
+    coordinator.async_add_listener(lock._handle_coordinator_update)
+    now = now_ms()
+    mqtt("mqtt_0071.json", hub_ms=now)
+    contact = coordinator._contacts[device.device_id]
+    assert lock.changed_by == "Manual"
+    mqtt(UNLOCK_ALERT, hub_ms=now - 1000)
+    assert lock.is_locked
+    assert lock.changed_by == "Manual"
+    assert coordinator._contacts[device.device_id] == contact
+
+
+def test_partial_mqtt_read_updates_activity_without_replaying_stale_door() -> None:
+    from custom_components.yolocal.event import YoLocalLockActivityEvent
+
+    coordinator, device, mqtt = lock_harness()
+    activity = YoLocalLockActivityEvent(coordinator, device)
+    fired = []
+    activity._fire = lambda name, _attrs=None: fired.append(name)
+    activity.async_write_ha_state = lambda: None
+    coordinator.async_add_listener(activity._handle_coordinator_update)
+    coordinator.register_device_event_listener(device.device_id, activity._handle_device_event)
+    now = now_ms()
+    mqtt(payload=DOOR_OPEN, hub_ms=now)
+    mqtt(payload={
+        "event": "LockV2.getState",
+        "data": {"state": {"lock": "unlocked", "door": "closed"}},
+    }, hub_ms=now - 1000)
+    assert not fired
+    assert lock_of(coordinator, device) == "unlocked"
+    assert door_of(coordinator, device) == "open"
+    mqtt("mqtt_0071.json", hub_ms=now + 1000)
+    assert fired == ["locked"]
+
+
+def test_lock_http_contact_survives_restart(monkeypatch) -> None:
+    coordinator, device, _mqtt = lock_harness()
+
+    async def healthy(_device):
+        return {"state": {"lock": "locked"}, "battery": 4}
+
+    coordinator._async_get_state_with_retry = healthy
+    asyncio.run(coordinator._async_update_data())
+    saved = coordinator._contact_store_data()
+    restarted, _device, _mqtt = lock_harness()
+
+    async def load():
+        return saved
+
+    async def unreachable(_device):
+        return None
+
+    monkeypatch.setattr(restarted._contact_store, "async_load", load)
+    restarted._async_get_state_with_retry = unreachable
+    asyncio.run(restarted._async_load_contact_state())
+    asyncio.run(restarted._async_update_data())
+    assert restarted.last_contact_at(device.device_id) == coordinator.last_contact_at(device.device_id)
+    assert restarted.get_state(device.device_id)["online"]
+
+
+@pytest.mark.parametrize("reply", [{}, {"battery": 4}, {"online": False, "state": {"lock": "locked"}}])
+def test_incomplete_lock_read_does_not_restore_availability(reply) -> None:
+    coordinator, device, _mqtt = lock_harness()
+    coordinator._states[device.device_id]["online"] = False
+
+    async def read(_device):
+        return reply
+
+    coordinator._async_get_state_with_retry = read
+    asyncio.run(coordinator._async_update_data())
+    assert coordinator.last_contact_at(device.device_id) is None
+    assert coordinator.get_state(device.device_id)["online"] is False

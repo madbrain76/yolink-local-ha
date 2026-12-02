@@ -25,3 +25,5 @@ the capture script made right after it.
 
 `getState` replies over MQTT carry no `reportAt`; the hub's envelope `time`
 is the only ordering signal.
+
+This set does not include a sanitized device-list entry or a Doorbell report.

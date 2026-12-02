@@ -26,3 +26,5 @@ Write exchanges captured separately on this lock, each with its own README:
 - `temporary_code/`: add and delete of a time-range temporary code (2026-11-29)
 - `user_pin/`: add and delete of a second PIN on an existing user (2026-11-29)
 - `set_attributes/`: a settings write, its confirming readback, and the restore (2026-11-30)
+
+This set does not include a sanitized device-list entry or a Doorbell report.
