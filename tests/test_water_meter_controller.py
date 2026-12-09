@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.helpers import entity_registry as er
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
 from custom_components.yolocal.api.client import ApiError
@@ -18,11 +19,15 @@ from custom_components.yolocal.binary_sensor import (
     YoLocalWaterFlowSensor,
     YoLocalWaterMeterAlarmSensor,
 )
+from custom_components.yolocal.const import DOMAIN
 from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
     YoLocalWaterMeterReadingSensor,
     build_sensor_entities,
     water_meter_volume,
+)
+from custom_components.yolocal.sensor import (
+    async_setup_entry as async_setup_sensor_entry,
 )
 from custom_components.yolocal.valve import build_valve_entities
 
@@ -53,6 +58,40 @@ def test_ys5018_meter_and_recent_usage_use_steps_per_unit() -> None:
     assert readings[f"{device.device_id}_meter"].native_value == pytest.approx(254509.6)
     assert readings[f"{device.device_id}_recentUsage_amount"].native_value == pytest.approx(0.1)
     assert readings[f"{device.device_id}_recentUsage_duration"].native_value == 1
+
+
+def test_ys5018_integer_daily_usage_reads_amount_only() -> None:
+    """A bare dailyUsage count feeds Daily usage; there is no Daily usage count."""
+    device, readings = _flowsmart_readings()
+
+    assert readings[f"{device.device_id}_dailyUsage_amount"].native_value == pytest.approx(0.1)
+    assert f"{device.device_id}_dailyUsage_times" not in readings
+
+
+def test_ys5018_retires_daily_usage_count_row() -> None:
+    """A Daily usage count row from an earlier release is retired on a YS5018-UC only."""
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    registry = er.async_get(hass)
+    for label, model in (("flowsmart", "YS5018-UC"), ("toilet", "YS5009-UC")):
+        device = make_device(
+            device_id=make_device_id(label), device_type="WaterMeterController", model=model
+        )
+        coordinator._devices[device.device_id] = device
+        entity_id = f"sensor.{label}_daily_usage_count"
+        registry.entities[entity_id] = SimpleNamespace(
+            entity_id=entity_id,
+            unique_id=f"{device.device_id}_dailyUsage_times",
+            platform=DOMAIN,
+            config_entry_id="entry",
+        )
+
+    asyncio.run(async_setup_sensor_entry(hass, entry, lambda _entities: None))
+
+    assert "sensor.flowsmart_daily_usage_count" not in registry.entities
+    assert "sensor.toilet_daily_usage_count" in registry.entities
 
 
 @pytest.mark.parametrize(

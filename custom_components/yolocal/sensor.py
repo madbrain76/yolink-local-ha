@@ -28,6 +28,9 @@ METER_STEP_FACTOR_SCALE = 100_000
 # report steps per unit (raw / factor), or units per step when the factor is
 # negative. This mirrors yolink-api, which the YoLink cloud integration uses.
 SCALED_STEP_FACTOR_MODELS = ("YS5009",)
+# WaterMeterController models that send dailyUsage as a bare count, so they have
+# no Daily usage count.
+BARE_DAILY_USAGE_MODELS = ("YS5018",)
 
 
 def water_meter_volume(
@@ -155,6 +158,9 @@ def build_sensor_entities(
             ]
         )
     elif device.device_type == "WaterMeterController":
+        bare_daily_usage = device.model is not None and device.model.startswith(
+            BARE_DAILY_USAGE_MODELS
+        )
         entities.extend(
             YoLocalWaterMeterReadingSensor(coordinator, device, key, name, parent)
             for key, name, parent in (
@@ -164,6 +170,7 @@ def build_sensor_entities(
                 ("amount", "Recent usage", "recentUsage"),
                 ("duration", "Recent usage duration", "recentUsage"),
             )
+            if not (bare_daily_usage and key == "times")
         )
 
     return entities
@@ -181,7 +188,7 @@ async def async_setup_entry(
         async_add_entities,
         build_sensor_entities,
         refresh_needed=_sensor_discovery_needed,
-        retirable_suffixes=("_battery",),
+        retirable_suffixes=("_battery", "_dailyUsage_times"),
     )
 
 
@@ -219,7 +226,12 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
             else self.state_value(self._key)
         )
         if self._parent:
-            value = value.get(self._key) if isinstance(value, dict) else None
+            if isinstance(value, dict):
+                value = value.get(self._key)
+            elif not (self._parent == "dailyUsage" and self._key == "amount"):
+                # Models such as the YS5018-UC send dailyUsage as a bare count
+                # with no usage count, so only the amount can read it.
+                value = None
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return None
         if self._key not in {"meter", "amount"}:
