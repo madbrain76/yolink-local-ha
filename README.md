@@ -65,6 +65,7 @@ This project includes additional entities and diagnostics, not available in the 
 - THSensor/TempSensor models that report `recordInterval`: `Record interval`
 - TiltSensor: `Alert interval`, `Delay`, `Open remind delay`
 - WaterMeterController: `Water flowing`, `Leak alarm`, `Daily amount alarm`, `Duration alarm`, `Daily usage count alarm`, `Reminder alarm`, `Valve error`, `Meter reading`, `Daily usage`, `Daily usage count`, `Recent usage`, `Recent usage duration`
+  - YS5018-UC alarms instead: `Leak alarm`, `Amount overrun alarm`, `Duration overrun alarm`, `Open reminder alarm`, `Reminder alarm`, `High temperature alarm`, `Low temperature alarm`, `High flow rate alarm`, `Low flow rate alarm`
 
 Diagnostics entities listed as "bug" are being returned from the Yolink local API in JSON responses, but not actually applicable to the specific models. This integration merely exposes them. The values are bogus, and should be ignored.
 This bug would be best fixed by Yolink in their local API implementation, rather than manually blacklisted in this project.

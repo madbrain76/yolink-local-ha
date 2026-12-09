@@ -16,8 +16,13 @@ from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.binary_sensor import (
+    WATER_METER_ALARMS,
+    YS5018_WATER_METER_ALARMS,
     YoLocalWaterFlowSensor,
     YoLocalWaterMeterAlarmSensor,
+)
+from custom_components.yolocal.binary_sensor import (
+    async_setup_entry as async_setup_binary_sensor_entry,
 )
 from custom_components.yolocal.const import DOMAIN
 from custom_components.yolocal.sensor import (
@@ -92,6 +97,84 @@ def test_ys5018_retires_daily_usage_count_row() -> None:
 
     assert "sensor.flowsmart_daily_usage_count" not in registry.entities
     assert "sensor.toilet_daily_usage_count" in registry.entities
+
+
+def _setup_water_meter_binary_sensors(
+    models: dict[str, str], stale_alarms: tuple[str, ...] = ()
+):
+    """Run binary_sensor setup for WaterMeterControllers fed by the YS5018-UC capture."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    registry = er.async_get(hass)
+    devices = {}
+    for label, model in models.items():
+        device = make_device(
+            device_id=make_device_id(label), device_type="WaterMeterController", model=model
+        )
+        devices[label] = device
+        coordinator._devices[device.device_id] = device
+        coordinator._states[device.device_id] = coordinator._normalize_http_state(
+            capture["response"]["data"], device
+        )
+        for alarm_type in stale_alarms:
+            entity_id = f"binary_sensor.{label}_{alarm_type.lower()}"
+            registry.entities[entity_id] = SimpleNamespace(
+                entity_id=entity_id,
+                unique_id=f"{device.device_id}_alarm_{alarm_type}",
+                platform=DOMAIN,
+                config_entry_id="entry",
+            )
+    added: list = []
+    asyncio.run(async_setup_binary_sensor_entry(hass, entry, added.extend))
+    return devices, added, registry
+
+
+def test_ys5018_alarm_entities_match_reported_flags() -> None:
+    """The YS5018-UC gets the alarm flags it reports, each with a value."""
+    devices, added, _registry = _setup_water_meter_binary_sensors({"flowsmart": "YS5018-UC"})
+    device_id = devices["flowsmart"].device_id
+    alarms = {
+        entity._attr_unique_id: entity
+        for entity in added
+        if isinstance(entity, YoLocalWaterMeterAlarmSensor)
+    }
+
+    assert set(alarms) == {
+        f"{device_id}_alarm_{alarm_type}" for alarm_type, _name in YS5018_WATER_METER_ALARMS
+    }
+    assert all(entity.is_on is False for entity in alarms.values())
+
+
+def test_ys5009_keeps_its_alarm_entities() -> None:
+    """The YS5009-UC and unknown models keep the original alarm set."""
+    devices, added, _registry = _setup_water_meter_binary_sensors(
+        {"toilet": "YS5009-UC", "unknown": None}
+    )
+    for device in devices.values():
+        assert {
+            entity._attr_unique_id
+            for entity in added
+            if isinstance(entity, YoLocalWaterMeterAlarmSensor)
+            and entity._device.device_id == device.device_id
+        } == {f"{device.device_id}_alarm_{alarm_type}" for alarm_type, _name in WATER_METER_ALARMS}
+
+
+def test_ys5018_retires_alarm_rows_it_never_reports() -> None:
+    """Rows from the YS5009-UC alarm set are retired only on a YS5018-UC."""
+    stale = ("overrunAmount24H", "overrunDurationOnce", "overrunTimes24H", "valveError", "leak")
+    _devices, _added, registry = _setup_water_meter_binary_sensors(
+        {"flowsmart": "YS5018-UC", "toilet": "YS5009-UC"}, stale_alarms=stale
+    )
+
+    remaining = set(registry.entities)
+    assert "binary_sensor.flowsmart_leak" in remaining
+    assert not {
+        f"binary_sensor.flowsmart_{alarm.lower()}" for alarm in stale if alarm != "leak"
+    } & remaining
+    assert {f"binary_sensor.toilet_{alarm.lower()}" for alarm in stale} <= remaining
 
 
 @pytest.mark.parametrize(
