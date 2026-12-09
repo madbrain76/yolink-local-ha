@@ -23,6 +23,27 @@ from .coordinator import (
 from .entity import YoLocalEntity, async_setup_device_entities
 
 METER_STEP_FACTOR_SCALE = 100_000
+# WaterMeterController models whose meterStepFactor is a scaled step size, so a
+# raw count converts as raw x factor / METER_STEP_FACTOR_SCALE. Other models
+# report steps per unit (raw / factor), or units per step when the factor is
+# negative. This mirrors yolink-api, which the YoLink cloud integration uses.
+SCALED_STEP_FACTOR_MODELS = ("YS5009",)
+
+
+def water_meter_volume(
+    raw: int | float, factor: int | float, model: str | None
+) -> float | None:
+    """Convert a raw WaterMeterController count into the meter's volume unit."""
+    if model is None or model.startswith(SCALED_STEP_FACTOR_MODELS):
+        # An unknown model keeps the conversion this integration has always used.
+        if factor <= 0:
+            return None
+        return raw * factor / METER_STEP_FACTOR_SCALE
+    if factor > 0:
+        return raw / factor
+    if factor < 0:
+        return raw * abs(factor)
+    return None
 
 
 def _device_has_battery(coordinator: YoLocalCoordinator, device) -> bool:
@@ -206,9 +227,9 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
 
         attributes = self.state_value("attributes", fallback=True)
         factor = attributes.get("meterStepFactor") if isinstance(attributes, dict) else None
-        if not isinstance(factor, (int, float)) or isinstance(factor, bool) or factor <= 0:
+        if not isinstance(factor, (int, float)) or isinstance(factor, bool):
             return None
-        return value * factor / METER_STEP_FACTOR_SCALE
+        return water_meter_volume(value, factor, self._device.model)
 
 
 class YoLocalBatterySensor(YoLocalEntity, SensorEntity):

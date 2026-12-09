@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
 from custom_components.yolocal.api.client import ApiError
@@ -19,8 +22,60 @@ from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
     YoLocalWaterMeterReadingSensor,
     build_sensor_entities,
+    water_meter_volume,
 )
 from custom_components.yolocal.valve import build_valve_entities
+
+CAPTURES = Path(__file__).resolve().parents[1] / "captures/devices"
+
+
+def _flowsmart_readings() -> tuple[Device, dict[str, YoLocalWaterMeterReadingSensor]]:
+    """Build YS5018-UC reading sensors from the sanitized FlowSmart capture."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = coordinator._normalize_http_state(
+        capture["response"]["data"], device
+    )
+    readings = {
+        entity._attr_unique_id: entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterMeterReadingSensor)
+    }
+    return device, readings
+
+
+def test_ys5018_meter_and_recent_usage_use_steps_per_unit() -> None:
+    """YS5018-UC divides raw counts by meterStepFactor, matching the YoLink cloud."""
+    device, readings = _flowsmart_readings()
+
+    assert readings[f"{device.device_id}_meter"].native_value == pytest.approx(254509.6)
+    assert readings[f"{device.device_id}_recentUsage_amount"].native_value == pytest.approx(0.1)
+    assert readings[f"{device.device_id}_recentUsage_duration"].native_value == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "raw", "factor", "expected"),
+    [
+        ("YS5009-UC", 2886895, 1117, 32246.61715),
+        (None, 2886895, 1117, 32246.61715),
+        ("YS5009-UC", 2886895, 0, None),
+        ("YS5009-UC", 2886895, -10, None),
+        ("YS5018-UC", 2545096, 10, 254509.6),
+        ("YS5018-UC", 5, -10, 50),
+        ("YS5018-UC", 5, 0, None),
+    ],
+)
+def test_water_meter_volume_follows_model(
+    model: str | None, raw: int, factor: int, expected: float | None
+) -> None:
+    """Only YS5009 models, or an unknown model, use the scaled step factor."""
+    result = water_meter_volume(raw, factor, model)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == pytest.approx(expected)
 
 
 def test_water_meter_controller_capture_updates_entities() -> None:

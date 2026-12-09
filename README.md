@@ -73,7 +73,7 @@ Outlet `Power` is derived from the local API `power` field, which reports deciwa
 
 GarageDoor controllers only pulse the opener's relay and report no door position, and the local API doesn't report which sensor is paired with them in the YoLink app. So the integration exposes a `Toggle` button: each press sends one `GarageDoor.toggle`, which is never retried, and a press while one is still being sent is ignored. A pulse can start, stop or reverse the door depending on the opener, so anything built on this button, such as a cover combined with a door sensor, has to make sure it never sends a second pulse before the sensor has reported the result of the first.
 
-WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes.
+WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes. The YS5009-UC's `meterStepFactor` is a scaled step size (`raw × factor / 100000`); other models, such as the YS5018-UC, report steps per unit (`raw / factor`), the same conversion the YoLink cloud integration uses.
 
 The THSensor `Continuous alert interval` diagnostic (previously named `Reporting interval`) controls repeated alerts. The separate `Record interval` diagnostic shows the configured sampling interval, in minutes, when the device supplies it. Existing alert-interval entity IDs are preserved.
 
