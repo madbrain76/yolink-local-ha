@@ -1,0 +1,82 @@
+{
+  "captured_at": "2026-12-09T04:42:40.520885+00:00",
+  "device_id": "WaterMeterController-2",
+  "device_name": "WaterMeterController-2",
+  "display_type": "WaterMeterController",
+  "env_name": "YOLINK_WATER_5018_SERIAL",
+  "mqtt_payload": {
+    "data": {
+      "alarm": {
+        "amountOverrun": false,
+        "durationOverrun": false,
+        "highFlowRate": false,
+        "highTemp": false,
+        "leak": false,
+        "lowFlowRate": false,
+        "lowTemp": false,
+        "openReminder": false,
+        "reminder": false
+      },
+      "alarmSilenceRemaining": 0,
+      "attributes": {
+        "alarmSilenceDuration": 0,
+        "alertInterval": 0,
+        "autoCloseValve": false,
+        "flowRateLimit": {
+          "max": 65534,
+          "min": 0
+        },
+        "leakLimit": 38,
+        "leakPlan": "off",
+        "meterStepFactor": 10,
+        "meterUnit": 3,
+        "openReminder": 0,
+        "overrunAmount": 1514,
+        "overrunAmountACV": false,
+        "overrunDuration": 30,
+        "overrunDurationACV": false,
+        "screenMeterUnit": 0,
+        "tempLimit": {
+          "max": 46.2,
+          "min": 0
+        }
+      },
+      "battery": 4,
+      "dailyUsage": 4610,
+      "loraInfo": {
+        "devNetType": "D",
+        "gatewayId": "REDACTED",
+        "gateways": 1,
+        "signal": -35
+      },
+      "loraP2PHash": "REDACTED",
+      "powerSupply": "battery",
+      "recentUsage": {
+        "amount": 16,
+        "duration": 1
+      },
+      "state": {
+        "flowRate": 0,
+        "meter": 2598633,
+        "meterVersion": "010048",
+        "pipeDiameter": 25,
+        "valve": "open",
+        "waterFlowing": false
+      },
+      "temperature": 25.4,
+      "tz": -5,
+      "valveDelay": {
+        "ch": 1,
+        "off": 0
+      },
+      "version": "1816"
+    },
+    "deviceId": "WaterMeterController-2",
+    "event": "WaterMeterController.getState",
+    "msgid": "1796791360510",
+    "time": 1796791360511
+  },
+  "raw_type": "WaterMeterController",
+  "sequence": 1,
+  "topic": "ylsubnet/REDACTED_NET_ID/WaterMeterController-2/report"
+}
