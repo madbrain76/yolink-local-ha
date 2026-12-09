@@ -42,6 +42,18 @@ type DeviceRegistryListener = Callable[[list[Device], list[Device]], None]
 TRANSIENT_DEVICE_UNREACHABLE = "000201"
 STALE_REPORT_AGE = timedelta(hours=12)
 MQTT_EVENT_MAX_DELAY = timedelta(minutes=30)
+# Device types whose getState the hub answers by querying the device over the
+# radio instead of from its report cache. Such a query can time out (000201)
+# while the device is fine and still reporting, so a failed read marks one of
+# these offline only after this much silence. Battery valves report only every
+# few hours, so for them a failed read never shortens STALE_REPORT_AGE.
+LIVE_READ_OFFLINE_GRACE: dict[str, timedelta] = {
+    "Outlet": timedelta(minutes=30),
+    "WaterMeterController": STALE_REPORT_AGE,
+}
+# After repeated failed reads, skip polling a live-read device for a while so
+# unanswerable queries do not keep the hub's radio busy for other devices.
+LIVE_READ_BACKOFF_MAX = timedelta(hours=1)
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
 DEVICE_DISCOVERY_MIN_SPACING = timedelta(seconds=10)
 HUB_HEALTH_FAILURE_THRESHOLD = 2
@@ -238,6 +250,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._contacts: dict[str, dict[str, str]] = {}
         self._th_measurements: dict[str, dict[str, list[Any]]] = {}
         self._battery_device_ids: set[str] = set()
+        self._poll_backoff: dict[str, tuple[int, datetime]] = {}
+        self._live_read_lock = asyncio.Lock()
         self._contact_store: Store[dict[str, Any]] = Store(
             hass,
             CONTACT_STORE_VERSION,
@@ -671,6 +685,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     device,
                 )
                 for device_id, device in self._devices.items()
+                if not self._poll_backed_off(device_id)
             )
         )
 
@@ -678,6 +693,15 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         for device_id, incoming_state, unreachable, authoritative in results:
             current_state = refreshed_states.get(device_id, {})
             if unreachable:
+                self._note_poll_failure(device_id)
+                if not self._poll_failure_marks_offline(device_id, current_state):
+                    last_contact = self._latest_contact(device_id, current_state)
+                    _LOGGER.debug(
+                        "Keeping %s online after getState 000201; last contact %s",
+                        device_id,
+                        last_contact.isoformat() if last_contact else "<missing>",
+                    )
+                    continue
                 refreshed_states[device_id] = self._mark_unreachable(
                     device_id,
                     current_state,
@@ -687,6 +711,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         device_id, "getState", "000201", current_state
                     )
             elif incoming_state is not None:
+                self._poll_backoff.pop(device_id, None)
                 if self._is_older_report(current_state, incoming_state):
                     # Keep the stale-response policy, but record any rejected
                     # offline flag because these clocks can have different origins.
@@ -750,7 +775,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         observable on the raw payload, never on the normalized one.
         """
         try:
-            state = await self._async_get_state_with_retry(device)
+            if device.device_type in LIVE_READ_OFFLINE_GRACE:
+                # The hub answers these over the radio one query at a time, so
+                # concurrent reads would wait on each other and time out.
+                async with self._live_read_lock:
+                    state = await self._async_get_state_with_retry(device)
+            else:
+                state = await self._async_get_state_with_retry(device)
             if state is None:
                 return device_id, None, True, False
         except Exception as err:
@@ -1365,6 +1396,47 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 normalized_state, _parse_timestamp(normalized_state.get("reportAt"))
             )
         return normalized_state
+
+    def _poll_backed_off(self, device_id: str) -> bool:
+        """Return True while a live-read device is skipped after failed reads."""
+        backoff = self._poll_backoff.get(device_id)
+        return backoff is not None and dt_util.utcnow() < backoff[1]
+
+    def _note_poll_failure(self, device_id: str) -> None:
+        """Back off polling a live-read device after consecutive failed reads."""
+        device = self._devices.get(device_id)
+        if device is None or device.device_type not in LIVE_READ_OFFLINE_GRACE:
+            return
+        failures = self._poll_backoff.get(device_id, (0, dt_util.utcnow()))[0] + 1
+        delay = (
+            min(UPDATE_INTERVAL * 2 ** (failures - 1), LIVE_READ_BACKOFF_MAX)
+            if failures > 1
+            else timedelta(0)
+        )
+        self._poll_backoff[device_id] = (failures, dt_util.utcnow() + delay)
+
+    def _poll_failure_marks_offline(self, device_id: str, state: dict[str, Any]) -> bool:
+        """Decide whether a failed getState marks a device offline.
+
+        Devices answered from the hub's cache go offline at once. A live-read
+        device goes offline only when it has also been silent for its grace
+        period; otherwise its reports keep it available.
+        """
+        device = self._devices.get(device_id)
+        grace = LIVE_READ_OFFLINE_GRACE.get(device.device_type) if device else None
+        if grace is None:
+            return True
+        last_contact = self._latest_contact(device_id, state)
+        return last_contact is None or dt_util.utcnow() - last_contact > grace
+
+    def _latest_contact(self, device_id: str, state: dict[str, Any]) -> datetime | None:
+        """Return the newest contact from cached state or the durable ledger.
+
+        Right after a restart the cache is empty while the ledger already holds
+        the last contact, so a startup read failure must consult both.
+        """
+        candidates = (device_contact_timestamp(state), self.last_contact_at(device_id))
+        return max((c for c in candidates if c is not None), default=None)
 
     def _mark_unreachable(
         self,

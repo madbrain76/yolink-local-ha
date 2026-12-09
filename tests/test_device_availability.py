@@ -419,8 +419,8 @@ def test_getstate_transport_failure_logs_safe_error_and_cached_state(caplog) -> 
     assert "private-transport-secret" not in caplog.text
 
 
-def test_async_update_data_000201_marks_recent_outlet_offline(caplog) -> None:
-    """Three explicit 000201 responses override a recent MQTT report."""
+def test_async_update_data_000201_keeps_recently_heard_outlet_online(caplog) -> None:
+    """A live-read device that reported recently stays online when reads time out."""
     coordinator = make_coordinator()
     device = make_device(device_id=make_device_id("outlet"), device_type="Outlet")
     coordinator._devices[device.device_id] = device
@@ -440,12 +440,137 @@ def test_async_update_data_000201_marks_recent_outlet_offline(caplog) -> None:
     refreshed = asyncio.run(coordinator._async_update_data())
 
     assert calls == 3
-    assert refreshed[device.device_id] == coordinator._states[device.device_id]
-    assert refreshed[device.device_id]["online"] is False
+    assert refreshed[device.device_id].get("online", True) is True
     assert refreshed[device.device_id]["state"]["state"] == "open"
-    assert YoLocalEntity(coordinator, device).available is False
-    assert "Failed to refresh state" not in caplog.text
-    assert caplog.text.count("YoLink device unavailable:") == 1
+    assert YoLocalEntity(coordinator, device).available is True
+    assert "YoLink device unavailable:" not in caplog.text
+
+
+def test_live_reads_take_turns_while_cached_reads_stay_concurrent() -> None:
+    """Outlet and valve reads run one at a time; sensor reads do not wait for them."""
+    coordinator = make_coordinator()
+    outlet = make_device(device_id=make_device_id("outlet"), device_type="Outlet")
+    valve = make_device(
+        device_id=make_device_id("valve"), device_type="WaterMeterController", model="YS5009-UC"
+    )
+    door = make_device(device_id=make_device_id("door"), device_type="DoorSensor")
+    coordinator._devices = {d.device_id: d for d in (outlet, valve, door)}
+    live_in_flight = 0
+    max_live_in_flight = 0
+    door_read_during_live_read = False
+
+    async def get_state(device: Device) -> dict[str, object]:
+        nonlocal live_in_flight, max_live_in_flight, door_read_during_live_read
+        if device.device_type == "DoorSensor":
+            door_read_during_live_read = live_in_flight > 0
+            return {"state": {"battery": 4, "state": "closed"}}
+        live_in_flight += 1
+        max_live_in_flight = max(max_live_in_flight, live_in_flight)
+        await asyncio.sleep(0.01)
+        live_in_flight -= 1
+        return {"state": {"state": "open", "valve": "open"}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    refreshed = asyncio.run(coordinator._async_update_data())
+
+    assert max_live_in_flight == 1
+    assert door_read_during_live_read is True
+    assert set(refreshed) == {outlet.device_id, valve.device_id, door.device_id}
+
+
+def test_water_meter_000201_waits_for_report_age() -> None:
+    """A controller that reports every few hours is not marked offline by a failed read."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        raise ApiError("000201", "Cannot connect to the device", "WaterMeterController.getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    for hours, expected_online in ((5, True), (13, False)):
+        coordinator._poll_backoff.clear()
+        coordinator._states[device.device_id] = {
+            "online": True,
+            "lastContactAt": (datetime.now(UTC) - timedelta(hours=hours)).isoformat(),
+            "state": {"valve": "open", "meter": 2886895},
+        }
+
+        refreshed = asyncio.run(coordinator._async_update_data())
+
+        assert refreshed[device.device_id].get("online", True) is expected_online
+        assert YoLocalEntity(coordinator, device).available is expected_online
+
+
+def test_startup_read_failure_uses_durable_contact() -> None:
+    """After a restart the cache is empty, but the saved contact keeps a valve online."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._record_contact(
+        device.device_id, datetime.now(UTC) - timedelta(hours=2), "reportAt"
+    )
+    assert device.device_id not in coordinator._states
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        raise ApiError("000201", "Cannot connect to the device", "WaterMeterController.getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    refreshed = asyncio.run(coordinator._async_update_data())
+
+    assert refreshed.get(device.device_id, {}).get("online", True) is True
+    assert YoLocalEntity(coordinator, device).available is True
+
+
+def test_live_read_backoff_skips_failing_device_and_resets_on_success(monkeypatch) -> None:
+    """Repeated failed reads back off polling until a read succeeds again."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {
+        "online": True,
+        "lastContactAt": datetime.now(UTC).isoformat(),
+        "state": {"valve": "open"},
+    }
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        "custom_components.yolocal.coordinator.dt_util.utcnow", lambda: now
+    )
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+    calls = 0
+    succeed = False
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        if succeed:
+            return {"state": {"valve": "open"}}
+        raise ApiError("000201", "Cannot connect to the device", "WaterMeterController.getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    def poll_round() -> int:
+        before = calls
+        asyncio.run(coordinator._async_update_data())
+        return calls - before
+
+    assert poll_round() == 3  # first failure: polled again next round
+    assert poll_round() == 3  # second failure: back off 10 minutes
+    now += timedelta(minutes=5)
+    assert poll_round() == 0
+    now += timedelta(minutes=6)
+    assert poll_round() == 3  # third failure: back off 20 minutes
+    now += timedelta(minutes=21)
+    succeed = True
+    assert poll_round() == 1
+    assert device.device_id not in coordinator._poll_backoff
+    assert poll_round() == 1
 
 
 def test_delayed_mqtt_report_does_not_make_stale_outlet_available() -> None:
