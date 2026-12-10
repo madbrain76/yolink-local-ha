@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.const import UnitOfVolume
 from homeassistant.helpers import entity_registry as er
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
@@ -245,26 +247,58 @@ def test_ys5018_retires_alarm_rows_it_never_reports() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "raw", "factor", "expected"),
+    ("model", "raw", "factor", "meter_unit", "expected"),
     [
-        ("YS5009-UC", 2886895, 1117, 32246.61715),
-        (None, 2886895, 1117, 32246.61715),
-        ("YS5009-UC", 2886895, 0, None),
-        ("YS5009-UC", 2886895, -10, None),
-        ("YS5018-UC", 2545096, 10, 254509.6),
-        ("YS5018-UC", 5, -10, 50),
-        ("YS5018-UC", 5, 0, None),
+        ("YS5009-UC", 2886895, 1117, 3, 32246.61715),
+        ("YS5009-UC", 2886895, 1117, 0, 32246.61715),
+        (None, 2886895, 1117, 3, 32246.61715),
+        ("YS5029-UC", 2886895, 1117, 3, 32246.61715),
+        ("YS5009-UC", 2886895, 0, 3, None),
+        ("YS5009-UC", 2886895, -10, 3, None),
+        ("YS5018-UC", 2545096, 10, 3, 254509.6),
+        ("YS5018-UC", 100, 10, 0, 37.85411784),
+        ("YS5018-UC", 100, 10, 1, 28316.846592),
+        ("YS5018-UC", 100, 10, 2, 10000.0),
+        ("YS5018-UC", 5, -10, 3, None),
+        ("YS5018-UC", 5, 0, 3, None),
+        ("YS5018-UC", 100, 10, None, None),
+        ("YS5018-UC", 100, 10, 7, None),
+        ("YS5018-UC", 100, 10, True, None),
     ],
 )
 def test_water_meter_volume_follows_model(
-    model: str | None, raw: int, factor: int, expected: float | None
+    model: str | None, raw: int, factor: int, meter_unit: object, expected: float | None
 ) -> None:
-    """Only YS5009 models, or an unknown model, use the scaled step factor."""
-    result = water_meter_volume(raw, factor, model)
+    """Only the YS5018-UC uses steps per meterUnit, normalized to liters.
+
+    Every other model, or an unknown one, keeps the scaled step factor and its
+    readings are unchanged.
+    """
+    result = water_meter_volume(raw, factor, model, meter_unit)
     if expected is None:
         assert result is None
     else:
         assert result == pytest.approx(expected)
+
+
+def test_ys5018_gallon_meter_is_shown_in_liters() -> None:
+    """A YS5018-UC set to gallons (meterUnit 0) reads 10 gal as about 37.85 L."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    payload = copy.deepcopy(capture["response"]["data"])
+    payload["attributes"]["meterUnit"] = 0
+    payload["state"]["meter"] = 100
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = coordinator._normalize_http_state(payload, device)
+    meter = next(
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterMeterReadingSensor) and entity._key == "meter"
+    )
+
+    assert meter._attr_native_unit_of_measurement == UnitOfVolume.LITERS
+    assert meter.native_value == pytest.approx(37.85411784)
 
 
 def test_water_meter_controller_capture_updates_entities() -> None:

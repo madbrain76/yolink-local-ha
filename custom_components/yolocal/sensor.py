@@ -23,30 +23,50 @@ from .coordinator import (
 from .entity import YoLocalEntity, async_setup_device_entities
 
 METER_STEP_FACTOR_SCALE = 100_000
-# WaterMeterController models whose meterStepFactor is a scaled step size, so a
-# raw count converts as raw x factor / METER_STEP_FACTOR_SCALE. Other models
-# report steps per unit (raw / factor), or units per step when the factor is
-# negative. This mirrors yolink-api, which the YoLink cloud integration uses.
-SCALED_STEP_FACTOR_MODELS = ("YS5009",)
+# WaterMeterController models whose meterStepFactor is steps per meterUnit, so a
+# raw count converts as raw / factor in that unit. Confirmed for the YS5018-UC by
+# captures/devices/WaterMeterController-2; every other model keeps the scaled
+# step size (raw x factor / METER_STEP_FACTOR_SCALE) until captures show otherwise.
+STEPS_PER_UNIT_MODELS = ("YS5018",)
+# Liters per WaterMeterController meterUnit code (the codes yolink-api uses).
+METER_UNIT_LITERS: dict[int, float] = {
+    0: 3.785411784,  # US gallon
+    1: 2831.6846592,  # hundred cubic feet
+    2: 1000.0,  # cubic meter
+    3: 1.0,  # liter
+}
 # WaterMeterController models that send dailyUsage as a bare count, so they have
 # no Daily usage count.
 BARE_DAILY_USAGE_MODELS = ("YS5018",)
 
 
+def is_steps_per_unit_model(model: str | None) -> bool:
+    """Return whether the hub identifies a steps-per-unit model (YS5018-UC)."""
+    return model is not None and model.startswith(STEPS_PER_UNIT_MODELS)
+
+
 def water_meter_volume(
-    raw: int | float, factor: int | float, model: str | None
+    raw: int | float,
+    factor: int | float,
+    model: str | None,
+    meter_unit: object = None,
 ) -> float | None:
-    """Convert a raw WaterMeterController count into the meter's volume unit."""
-    if model is None or model.startswith(SCALED_STEP_FACTOR_MODELS):
-        # An unknown model keeps the conversion this integration has always used.
-        if factor <= 0:
+    """Convert a raw WaterMeterController count into liters."""
+    if is_steps_per_unit_model(model):
+        liters = (
+            METER_UNIT_LITERS.get(meter_unit)
+            if isinstance(meter_unit, int) and not isinstance(meter_unit, bool)
+            else None
+        )
+        if factor <= 0 or liters is None:
+            # Without a positive factor and a known unit there is no safe reading.
             return None
-        return raw * factor / METER_STEP_FACTOR_SCALE
-    if factor > 0:
-        return raw / factor
-    if factor < 0:
-        return raw * abs(factor)
-    return None
+        return raw / factor * liters
+    # Every other model, or an unknown one, keeps the conversion this
+    # integration has always used.
+    if factor <= 0:
+        return None
+    return raw * factor / METER_STEP_FACTOR_SCALE
 
 
 def _device_has_battery(coordinator: YoLocalCoordinator, device) -> bool:
@@ -238,10 +258,14 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
             return value
 
         attributes = self.state_value("attributes", fallback=True)
-        factor = attributes.get("meterStepFactor") if isinstance(attributes, dict) else None
+        if not isinstance(attributes, dict):
+            return None
+        factor = attributes.get("meterStepFactor")
         if not isinstance(factor, (int, float)) or isinstance(factor, bool):
             return None
-        return water_meter_volume(value, factor, self._device.model)
+        return water_meter_volume(
+            value, factor, self._device.model, attributes.get("meterUnit")
+        )
 
 
 class YoLocalBatterySensor(YoLocalEntity, SensorEntity):

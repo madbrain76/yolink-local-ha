@@ -45,7 +45,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | TempSensor | Sensor | Temperature, battery | YS8004-UC
 | THSensor | Sensor | Temperature, humidity, battery | YS8003-UC, YS8005-UC, YS8007-UC
 | TiltSensor | Binary Sensor | Open/closed state, battery | YS7706-UC
-| WaterMeterController | Valve, Binary Sensor, Sensor | Valve control, water flow, alarms, meter and usage readings, battery | YS5009-UC
+| WaterMeterController | Valve, Binary Sensor, Sensor | Valve control, water flow, alarms, meter and usage readings, battery | YS5009-UC, YS5018-UC
 
 Additional device types can be added -- contributions welcome.
 
@@ -74,7 +74,9 @@ Outlet `Power` is derived from the local API `power` field, which reports deciwa
 
 GarageDoor controllers only pulse the opener's relay and report no door position, and the local API doesn't report which sensor is paired with them in the YoLink app. So the integration exposes a `Toggle` button: each press sends one `GarageDoor.toggle`, which is never retried, and a press while one is still being sent is ignored. A pulse can start, stop or reverse the door depending on the opener, so anything built on this button, such as a cover combined with a door sensor, has to make sure it never sends a second pulse before the sensor has reported the result of the first.
 
-WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes. The YS5009-UC's `meterStepFactor` is a scaled step size (`raw × factor / 100000`); other models, such as the YS5018-UC, report steps per unit (`raw / factor`), the same conversion the YoLink cloud integration uses.
+WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes. The YS5009-UC's `meterStepFactor` is a scaled step size (`raw × factor / 100000`). The YS5018-UC reports steps per `meterUnit` (`raw / factor`), the same conversion the YoLink cloud integration uses; its readings are converted to liters from gallons, hundred cubic feet or cubic meters as `meterUnit` says, and show no value for an unknown unit. Other models keep the YS5009-UC conversion until captures confirm theirs.
+
+Upgrading a YS5018-UC from an earlier release: Meter reading and Daily usage were 1000x too small before, so the first corrected value is a large jump. Home Assistant's long-term statistics record that jump once as usage (on the Energy dashboard's water graph too); adjust that hour's sum in the statistics tools if it matters to you.
 
 The THSensor `Continuous alert interval` diagnostic (previously named `Reporting interval`) controls repeated alerts. The separate `Record interval` diagnostic shows the configured sampling interval, in minutes, when the device supplies it. Existing alert-interval entity IDs are preserved.
 
