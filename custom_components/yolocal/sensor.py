@@ -45,6 +45,11 @@ def is_steps_per_unit_model(model: str | None) -> bool:
     return model is not None and model.startswith(STEPS_PER_UNIT_MODELS)
 
 
+def sends_bare_daily_usage(model: str | None) -> bool:
+    """Return whether the hub identifies a model that has no Daily usage count."""
+    return model is not None and model.startswith(BARE_DAILY_USAGE_MODELS)
+
+
 def water_meter_volume(
     raw: int | float,
     factor: int | float,
@@ -178,9 +183,7 @@ def build_sensor_entities(
             ]
         )
     elif device.device_type == "WaterMeterController":
-        bare_daily_usage = device.model is not None and device.model.startswith(
-            BARE_DAILY_USAGE_MODELS
-        )
+        bare_daily_usage = sends_bare_daily_usage(device.model)
         entities.extend(
             YoLocalWaterMeterReadingSensor(coordinator, device, key, name, parent)
             for key, name, parent in (
@@ -217,9 +220,10 @@ def _retirable_sensor_suffixes(device) -> tuple[str, ...]:
     """Return the sensor rows to retire for a device.
 
     The Daily usage count row is retired only once the hub identifies the device
-    as a YS5018-UC, which sends dailyUsage as a bare count.
+    as a model that sends dailyUsage as a bare count (the YS5018-UC), the same
+    test that decides the row is not built.
     """
-    if device.device_type == "WaterMeterController" and is_steps_per_unit_model(device.model):
+    if device.device_type == "WaterMeterController" and sends_bare_daily_usage(device.model):
         return ("_battery", "_dailyUsage_times")
     return ("_battery",)
 

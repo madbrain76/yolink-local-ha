@@ -76,7 +76,7 @@ GarageDoor controllers only pulse the opener's relay and report no door position
 
 WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes. The YS5009-UC's `meterStepFactor` is a scaled step size (`raw × factor / 100000`). The YS5018-UC reports steps per `meterUnit` (`raw / factor`), the same conversion the YoLink cloud integration uses; its readings are converted to liters from gallons, hundred cubic feet or cubic meters as `meterUnit` says, and show no value for an unknown unit. Other models keep the YS5009-UC conversion until captures confirm theirs.
 
-Upgrading a YS5018-UC from an earlier release: Meter reading and Daily usage were 1000x too small before, so the first corrected value is a large jump. Home Assistant's long-term statistics record that jump once as usage (on the Energy dashboard's water graph too); adjust that hour's sum in the statistics tools if it matters to you.
+Upgrading a YS5018-UC from an earlier release: Meter reading and Recent usage were 1000x too small before, and Daily usage showed no value. The first corrected Meter reading is a large jump, which Home Assistant's long-term statistics record once as usage (on the Energy dashboard's water graph too); adjust that hour's sum in the statistics tools if it matters to you. Daily usage starts from its first value, so it causes no jump.
 
 The THSensor `Continuous alert interval` diagnostic (previously named `Reporting interval`) controls repeated alerts. The separate `Record interval` diagnostic shows the configured sampling interval, in minutes, when the device supplies it. Existing alert-interval entity IDs are preserved.
 
