@@ -45,8 +45,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             mqtt_port=DEFAULT_MQTT_PORT,
             hosts=hosts,
         )
-        # Perform the first data refresh so the coordinator (and therefore
-        # all entities) have valid state before platforms are set up.
+        # Perform the first data refresh so sensors have valid state before
+        # platforms are set up. Outlets and water meter controllers are read
+        # over the hub's radio in the background; startup does not wait.
         await coordinator.async_config_entry_first_refresh()
     except AuthenticationError as err:
         if coordinator is not None:

@@ -15,6 +15,8 @@ from yolink_test_helpers import (
     make_coordinator,
     make_device,
     make_device_id,
+    refresh_states,
+    run_background_tasks,
 )
 
 from custom_components.yolocal.api.client import ApiError
@@ -290,7 +292,7 @@ def test_async_update_data_marks_silent_device_offline_after_transient_device_un
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert calls == 3
     assert refreshed[device.device_id]["online"] is False
@@ -345,7 +347,7 @@ def test_getstate_online_false_logs_response_fields_without_payload(caplog) -> N
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
 
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert "source=getState result=success" in caplog.text
     assert "online=False" in caplog.text
@@ -366,7 +368,7 @@ def test_getstate_diagnostic_rejects_malformed_report_time(caplog) -> None:
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
 
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert "reportAt=<invalid>" in caplog.text
     assert "private-timestamp-secret" not in caplog.text
@@ -411,7 +413,7 @@ def test_getstate_transport_failure_logs_safe_error_and_cached_state(caplog) -> 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
 
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert "getState request failed" in caplog.text
     assert "error_type=RuntimeError" in caplog.text
@@ -438,7 +440,7 @@ def test_async_update_data_000201_keeps_recently_heard_outlet_online(caplog) -> 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert calls == 3
     assert refreshed[device.device_id].get("online", True) is True
@@ -472,8 +474,9 @@ def test_live_reads_take_turns_while_cached_reads_stay_concurrent() -> None:
         return {"state": {"state": "open", "valve": "open"}}
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    run_background_tasks(coordinator)
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert max_live_in_flight == 1
     assert door_read_during_live_read is True
@@ -498,7 +501,7 @@ def test_water_meter_000201_waits_for_report_age() -> None:
             "state": {"valve": "open", "meter": 2886895},
         }
 
-        refreshed = asyncio.run(coordinator._async_update_data())
+        refreshed = asyncio.run(refresh_states(coordinator))
 
         assert refreshed[device.device_id].get("online", True) is expected_online
         assert YoLocalEntity(coordinator, device).available is expected_online
@@ -519,7 +522,7 @@ def test_startup_read_failure_uses_durable_contact() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert refreshed.get(device.device_id, {}).get("online", True) is True
     assert YoLocalEntity(coordinator, device).available is True
@@ -563,7 +566,7 @@ def test_live_read_backoff_past_forty_failures_keeps_other_devices_updating(monk
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
     for _round in range(45):
-        refreshed = asyncio.run(coordinator._async_update_data())
+        refreshed = asyncio.run(refresh_states(coordinator))
         assert refreshed[outlet.device_id]["state"]["power"] == outlet_reads
         now += timedelta(minutes=61)
 
@@ -606,7 +609,7 @@ def test_live_read_backoff_skips_failing_device_and_resets_on_success(monkeypatc
 
     def poll_round() -> int:
         before = calls
-        asyncio.run(coordinator._async_update_data())
+        asyncio.run(refresh_states(coordinator))
         return calls - before
 
     assert poll_round() == 3  # first failure: polled again next round
@@ -724,7 +727,7 @@ def test_naive_report_time_does_not_abort_multi_device_refresh() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert refreshed[unreachable.device_id]["online"] is False
     assert refreshed[reachable.device_id]["state"]["power"] == 57

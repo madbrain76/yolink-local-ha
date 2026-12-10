@@ -6,7 +6,12 @@ import asyncio
 from types import SimpleNamespace
 
 from homeassistant.helpers import entity_registry as er
-from yolink_test_helpers import make_coordinator, make_device, make_device_id
+from yolink_test_helpers import (
+    make_coordinator,
+    make_device,
+    make_device_id,
+    refresh_states,
+)
 
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.const import DOMAIN
@@ -161,7 +166,7 @@ def test_retired_battery_row_also_clears_statistics() -> None:
         return {"online": True, "state": "open"}
 
     coordinator._client = SimpleNamespace(get_state=bare_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert recorder.cleared == [["sensor.theater_pdu_battery"]]
 

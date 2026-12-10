@@ -1,8 +1,10 @@
-"""Live-read queue: ordering, startup, offline deadlines, the shared lock, and removal.
+"""Live-read queue: ordering, refresh and shutdown, offline deadlines, the shared lock.
 
 The hub answers getState for outlets and water meter controllers over the radio,
 one query at a time, and sensors from its report cache. These tests cover how
 the coordinator keeps those reads from delaying or overwriting other updates.
+Every read takes a ticket when it is queued; whatever path issued it (polling,
+discovery or a command), its reply is applied only under that ticket.
 """
 
 from __future__ import annotations
@@ -11,11 +13,14 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from yolink_test_helpers import (
     deliver_mqtt_report,
     make_coordinator,
     make_device,
     make_device_id,
+    refresh_states,
+    run_background_tasks,
 )
 
 from custom_components.yolocal.api.client import ApiError
@@ -42,6 +47,11 @@ def _pin_clock(monkeypatch, start: datetime) -> list[datetime]:
     return clock
 
 
+async def _let_tasks_run() -> None:
+    for _ in range(20):
+        await _yield(0)
+
+
 def _outlet(label: str = "outlet") -> Device:
     return make_device(device_id=make_device_id(label), device_type="Outlet", model="YS6614-UC")
 
@@ -52,8 +62,23 @@ def _leak_sensor() -> Device:
     )
 
 
+def _record_notifications(coordinator) -> list[dict]:
+    notified: list[dict] = []
+    original_notify = coordinator.async_set_updated_data
+
+    def record_notify(data: dict) -> None:
+        notified.append(data)
+        original_notify(data)
+
+    coordinator.async_set_updated_data = record_notify
+    return notified
+
+
+# --- Ordering: a reply never replaces a newer update -------------------------
+
+
 def test_timestamp_free_read_does_not_overwrite_a_newer_mqtt_event(monkeypatch) -> None:
-    """An outlet report that arrives while its read is queued wins over that read."""
+    """An outlet report that arrives while its read is in flight wins over that read."""
     now = datetime.now(UTC)
     _pin_clock(monkeypatch, now)
     coordinator = make_coordinator()
@@ -73,33 +98,149 @@ def test_timestamp_free_read_does_not_overwrite_a_newer_mqtt_event(monkeypatch) 
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[outlet.device_id]["state"]["power"] == 99
 
     report_during_read = False
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[outlet.device_id]["state"]["power"] == 5
 
 
-def test_cached_reads_are_applied_while_live_reads_are_still_queued(monkeypatch) -> None:
-    """A sensor update reaches listeners before a slow outlet read finishes."""
+@pytest.mark.parametrize("reply", ["unreachable", "transport error", "timestamp-free"])
+def test_discovery_read_keeps_newer_mqtt_state(monkeypatch, reply: str) -> None:
+    """A discovered outlet's initial read cannot clear or replace an MQTT update.
+
+    The report arrives while the initial read is in flight; whether that read
+    fails or returns a reply without a report time, the report is kept.
+    """
     now = datetime.now(UTC)
     _pin_clock(monkeypatch, now)
     coordinator = make_coordinator()
+    outlet = _outlet()
+
+    async def get_devices() -> list[Device]:
+        return [outlet]
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        deliver_mqtt_report(coordinator, outlet, reported_at=now, power=99)
+        if reply == "unreachable":
+            raise UNREACHABLE
+        if reply == "transport error":
+            raise TimeoutError
+        return {"state": {"state": "open", "power": 5}}
+
+    coordinator._client = SimpleNamespace(
+        get_devices=get_devices, get_state=get_state, host="127.0.0.1"
+    )
+
+    assert asyncio.run(coordinator._async_refresh_devices()) is True
+
+    state = coordinator.get_state(outlet.device_id)
+    assert state["online"] is True
+    assert state["state"]["power"] == 99
+
+
+def test_timestamp_free_command_readback_keeps_newer_mqtt_state(monkeypatch) -> None:
+    """The read after a command cannot replace an MQTT report that arrived during it."""
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._states[outlet.device_id] = {
+        "online": True,
+        "state": {"state": "open", "power": 1},
+    }
+
+    async def set_state(_device: Device, _params: dict) -> dict:
+        return {}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        deliver_mqtt_report(coordinator, outlet, reported_at=now, power=99, outlet_state="close")
+        return {"state": {"state": "open", "power": 5}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, set_state=set_state, host="127.0.0.1"
+    )
+
+    asyncio.run(coordinator.async_send_command(outlet.device_id, {"state": "close"}))
+
+    state = coordinator.get_state(outlet.device_id)["state"]
+    assert state == {"power": 99, "state": "close", "watt": 0}
+
+
+@pytest.mark.parametrize("readback", ["timestamp-free", "unreachable"])
+def test_transport_recovery_does_not_resend_a_command_mqtt_already_shows(
+    monkeypatch, readback: str
+) -> None:
+    """After a setState timeout, the newest state decides whether to send it again.
+
+    MQTT reports the requested state while the follow-up read is in flight. That
+    read then returns an older, timestamp-free state or fails; either way the
+    report is kept and the command is not sent a second time.
+    """
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._states[outlet.device_id] = {
+        "online": True,
+        "state": {"state": "open", "power": 1},
+    }
+    commands: list[dict] = []
+    reads = 0
+
+    async def set_state(_device: Device, params: dict) -> dict:
+        commands.append(params)
+        if len(commands) == 1:
+            raise TimeoutError
+        return {}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            deliver_mqtt_report(
+                coordinator, outlet, reported_at=now, power=2, outlet_state="close"
+            )
+            if readback == "unreachable":
+                raise UNREACHABLE
+            return {"state": {"state": "open", "power": 1}}
+        return {"state": {"state": "close", "power": 2}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state,
+        set_state=set_state,
+        switch_host=lambda: None,
+        host="127.0.0.1",
+    )
+
+    asyncio.run(coordinator.async_send_command(outlet.device_id, {"state": "close"}))
+
+    assert commands == [{"state": "close"}]
+    assert coordinator.get_state(outlet.device_id)["state"]["state"] == "close"
+
+
+# --- Refresh and shutdown never wait for the radio queue ---------------------
+
+
+def test_refresh_applies_cached_reads_without_waiting_for_live_reads(monkeypatch) -> None:
+    """A refresh returns with sensor updates applied while an outlet read is in flight.
+
+    The live lane then applies and announces the outlet's result on its own.
+    """
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    run_background_tasks(coordinator)
     outlet = _outlet()
     sensor = _leak_sensor()
     coordinator._devices[outlet.device_id] = outlet
     coordinator._devices[sensor.device_id] = sensor
     coordinator._states[outlet.device_id] = {"online": True, "state": {}}
     coordinator._states[sensor.device_id] = {"online": True}
-    notified: list[dict] = []
-    original_notify = coordinator.async_set_updated_data
-
-    def record_notify(data: dict) -> None:
-        notified.append(data)
-        original_notify(data)
-
-    coordinator.async_set_updated_data = record_notify
+    notified = _record_notifications(coordinator)
 
     async def scenario() -> None:
         release_outlet = asyncio.Event()
@@ -111,53 +252,154 @@ def test_cached_reads_are_applied_while_live_reads_are_still_queued(monkeypatch)
             return {"state": "normal", "reportAt": now.isoformat()}
 
         coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
-        refresh = asyncio.ensure_future(coordinator._async_update_data())
-        for _ in range(20):
-            await _yield(0)
-        assert not refresh.done()
-        assert coordinator.get_state(sensor.device_id)["state"] == "normal"
-        assert notified and notified[-1][sensor.device_id]["state"] == "normal"
-        assert notified[-1][outlet.device_id]["state"] == {}
+
+        refreshed = await asyncio.wait_for(coordinator._async_update_data(), timeout=1)
+
+        assert refreshed[sensor.device_id]["state"] == "normal"
+        assert refreshed[outlet.device_id]["state"] == {}
+        lane = coordinator._live_lane
+        assert coordinator._live_lane_running()
         release_outlet.set()
-        refreshed = await refresh
-        assert refreshed[outlet.device_id]["state"]["power"] == 7
+        await lane
+        assert coordinator.get_state(outlet.device_id)["state"]["power"] == 7
+        assert notified[-1][outlet.device_id]["state"]["power"] == 7
+        assert coordinator._live_lane is None
 
     asyncio.run(scenario())
 
 
-def test_first_refresh_does_not_wait_for_live_reads(monkeypatch) -> None:
-    """At startup the live lane runs in the background; cached reads are applied at once."""
+def test_refresh_does_not_wait_for_a_busy_live_lane(monkeypatch) -> None:
+    """Offline deadlines and cached polls run on schedule while a live read hangs.
+
+    The second outlet's reads fail until it is backed off, and its grace period
+    runs out while the first outlet's read is stuck. It goes offline at the
+    next refresh anyway, the leak sensor is polled at every refresh, and no
+    second lane starts meanwhile.
+    """
+    start = datetime.now(UTC)
+    clock = _pin_clock(monkeypatch, start)
+    coordinator = make_coordinator()
+    run_background_tasks(coordinator)
+    stuck = _outlet("stuck")
+    silent = _outlet("silent")
+    sensor = _leak_sensor()
+    for device in (stuck, silent, sensor):
+        coordinator._devices[device.device_id] = device
+    coordinator._states[stuck.device_id] = {"online": True, "state": {}}
+    coordinator._states[silent.device_id] = {
+        "online": True,
+        "lastContactAt": (start - timedelta(minutes=25)).isoformat(),
+        "state": {"state": "open"},
+    }
+    coordinator._states[sensor.device_id] = {"online": True}
+    reads: list[str] = []
+    hang = False
+
+    async def scenario() -> None:
+        nonlocal hang
+        release_stuck = asyncio.Event()
+
+        async def get_state(device: Device) -> dict[str, object]:
+            reads.append(device.device_id)
+            if device.device_id == stuck.device_id:
+                if hang:
+                    await release_stuck.wait()
+                return {"state": {"state": "open", "power": 1 if hang else 0}}
+            if device.device_id == silent.device_id:
+                raise UNREACHABLE
+            return {"state": "normal", "reportAt": clock[0].isoformat()}
+
+        coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+        # Two failed rounds inside its grace period; the second starts a backoff.
+        for minute in (0, 1):
+            clock[0] = start + timedelta(minutes=minute)
+            states = await refresh_states(coordinator)
+            assert states[silent.device_id]["online"] is True
+        assert coordinator._poll_backed_off(silent.device_id)
+
+        hang = True
+        reads.clear()
+        clock[0] = start + timedelta(minutes=6)  # 31 minutes of silence, backed off
+        refreshed = await asyncio.wait_for(coordinator._async_update_data(), timeout=1)
+        lane = coordinator._live_lane
+        await _let_tasks_run()
+        assert refreshed[silent.device_id]["online"] is False
+        assert reads == [stuck.device_id, sensor.device_id]
+
+        clock[0] = start + timedelta(minutes=8)
+        await asyncio.wait_for(coordinator._async_update_data(), timeout=1)
+        assert reads == [stuck.device_id, sensor.device_id, sensor.device_id]
+        assert coordinator._live_lane is lane
+
+        release_stuck.set()
+        await lane
+        assert coordinator.get_state(stuck.device_id)["state"]["power"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_stops_the_live_lane_before_the_final_save(monkeypatch) -> None:
+    """Unloading cancels and awaits the live lane, so it cannot publish during the save.
+
+    The stuck read would finish while the contact store saves; it is cancelled
+    first. An MQTT report arriving during the save is not applied either, so
+    nothing changes or is announced once shutdown has begun.
+    """
     now = datetime.now(UTC)
     _pin_clock(monkeypatch, now)
     coordinator = make_coordinator()
+    run_background_tasks(coordinator)
     outlet = _outlet()
-    sensor = _leak_sensor()
-    for device in (outlet, sensor):
-        coordinator._devices[device.device_id] = device
-    reads: list[str] = []
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._states[outlet.device_id] = {"online": True, "state": {}}
+    events: list[str] = []
+    original_notify = coordinator.async_set_updated_data
 
-    async def get_state(device: Device) -> dict[str, object]:
-        reads.append(device.device_id)
-        if device.device_id == outlet.device_id:
+    def record_notify(data: dict) -> None:
+        events.append("publish")
+        original_notify(data)
+
+    coordinator.async_set_updated_data = record_notify
+
+    async def scenario() -> None:
+        release_read = asyncio.Event()
+
+        async def get_state(_device: Device) -> dict[str, object]:
+            try:
+                await release_read.wait()
+            except asyncio.CancelledError:
+                events.append("read cancelled")
+                raise
             return {"state": {"state": "open", "power": 3}}
-        return {"state": "normal", "reportAt": now.isoformat()}
 
-    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
-    coordinator._defer_live_reads = True  # what _async_setup sets for the first refresh
+        async def save(_data: dict) -> None:
+            events.append("save")
+            release_read.set()
+            deliver_mqtt_report(coordinator, outlet, reported_at=now, power=8)
+            await _let_tasks_run()
+            events.append("saved")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+        coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+        coordinator._contact_store = SimpleNamespace(
+            async_save=save, async_delay_save=lambda *_args: None
+        )
+        coordinator._contact_store_enabled = True
+        coordinator._session = SimpleNamespace(close=lambda: _yield(0))
 
-    assert reads == [sensor.device_id]
-    assert refreshed[sensor.device_id]["state"] == "normal"
-    assert outlet.device_id not in refreshed
-    live_lane = coordinator.hass._scheduled_coroutines[-1]
+        refresh = asyncio.ensure_future(coordinator._async_update_data())
+        await _let_tasks_run()
+        await coordinator.async_shutdown()
+        await refresh
 
-    asyncio.run(live_lane)
+    asyncio.run(scenario())
 
-    assert reads == [sensor.device_id, outlet.device_id]
-    assert coordinator.get_state(outlet.device_id)["state"]["power"] == 3
+    assert events == ["read cancelled", "save", "saved"]
+    assert coordinator.get_state(outlet.device_id)["state"] == {}
     assert coordinator._live_lane is None
-    assert coordinator._defer_live_reads is False
+
+
+# --- Offline deadline and grace ----------------------------------------------
 
 
 def test_backed_off_outlet_goes_offline_once_its_grace_period_passes(monkeypatch) -> None:
@@ -172,6 +414,7 @@ def test_backed_off_outlet_goes_offline_once_its_grace_period_passes(monkeypatch
         "lastContactAt": (now - timedelta(minutes=84)).isoformat(),
         "state": {"state": "open"},
     }
+    coordinator._live_reads_failing.add(outlet.device_id)
     coordinator._poll_backoff[outlet.device_id] = (5, now + timedelta(minutes=30))
     reads: list[str] = []
 
@@ -181,7 +424,7 @@ def test_backed_off_outlet_goes_offline_once_its_grace_period_passes(monkeypatch
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert reads == []
     assert refreshed[outlet.device_id]["online"] is False
@@ -199,10 +442,11 @@ def test_recently_heard_backed_off_outlet_stays_online(monkeypatch) -> None:
         "lastContactAt": (now - timedelta(minutes=10)).isoformat(),
         "state": {"state": "open"},
     }
+    coordinator._live_reads_failing.add(outlet.device_id)
     coordinator._poll_backoff[outlet.device_id] = (3, now + timedelta(minutes=20))
     coordinator._client = SimpleNamespace(host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert refreshed[outlet.device_id]["online"] is True
 
@@ -227,20 +471,119 @@ def test_successful_read_defers_offline_without_counting_as_contact(monkeypatch)
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[outlet.device_id]["online"] is True
     assert outlet.device_id not in coordinator._contacts
     assert "lastContactAt" not in refreshed[outlet.device_id]
 
     reachable = False
     clock[0] = start + timedelta(minutes=5)
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[outlet.device_id]["online"] is True
 
     clock[0] = start + timedelta(minutes=31)
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[outlet.device_id]["online"] is False
     assert outlet.device_id not in coordinator._contacts
+
+
+def test_rejected_and_empty_replies_do_not_extend_the_offline_grace(monkeypatch) -> None:
+    """Only applied, non-empty replies can defer going offline after failed reads.
+
+    An older reply, a reply superseded by an update that is not radio contact,
+    and an empty reply all leave the grace running from the last contact, so
+    after three 000201 rounds the outlet is offline 31 minutes after it.
+    """
+    start = datetime.now(UTC)
+    clock = _pin_clock(monkeypatch, start)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._contacts[outlet.device_id] = {"at": start.isoformat(), "source": "reportAt"}
+    coordinator._states[outlet.device_id] = {
+        "online": True,
+        "reportAt": start.isoformat(),
+        "lastContactAt": start.isoformat(),
+        "state": {"state": "open", "power": 1},
+    }
+
+    async def older_reply(_device: Device) -> dict[str, object]:
+        return {
+            "reportAt": (start - timedelta(hours=1)).isoformat(),
+            "state": {"state": "open", "power": 2},
+        }
+
+    async def superseded_reply(_device: Device) -> dict[str, object]:
+        # A report carrying "online" updates the state but is not contact.
+        deliver_mqtt_report(coordinator, outlet, online=True, reported_at=clock[0], power=3)
+        return {"state": {"state": "open", "power": 4}}
+
+    async def empty_reply(_device: Device) -> dict[str, object]:
+        return {}
+
+    async def unreachable(_device: Device) -> dict[str, object]:
+        raise UNREACHABLE
+
+    for minute, get_state in (
+        (5, older_reply),
+        (10, superseded_reply),
+        (15, empty_reply),
+        (20, unreachable),
+        (25, unreachable),
+    ):
+        clock[0] = start + timedelta(minutes=minute)
+        coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+        refreshed = asyncio.run(refresh_states(coordinator))
+        assert outlet.device_id not in coordinator._last_good_read
+        assert refreshed[outlet.device_id]["online"] is True
+
+    clock[0] = start + timedelta(minutes=31)
+    refreshed = asyncio.run(refresh_states(coordinator))
+    assert refreshed[outlet.device_id]["online"] is False
+    assert coordinator.last_contact_at(outlet.device_id) == start
+
+
+@pytest.mark.parametrize(("heard_at_minute", "online_at_65"), [(None, False), (50, True)])
+def test_reads_defer_offline_at_most_one_grace_period_past_the_last_contact(
+    monkeypatch, heard_at_minute: int | None, online_at_65: bool
+) -> None:
+    """Reads alone keep a silent outlet available for at most twice its grace.
+
+    The hub may answer an outlet read from its cache, so ten minutes of good
+    reads after a contact cannot postpone the offline decision indefinitely:
+    with the last contact at minute 0, the reads count only up to minute 30,
+    and a failed read at minute 65 takes the outlet offline. A contact at
+    minute 50 restarts the grace.
+    """
+    start = datetime.now(UTC)
+    clock = _pin_clock(monkeypatch, start)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    deliver_mqtt_report(coordinator, outlet, reported_at=start, power=0)
+    reachable = True
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        if reachable:
+            return {"state": {"state": "open", "power": 5}}
+        raise UNREACHABLE
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    for minute in range(5, 55, 5):
+        clock[0] = start + timedelta(minutes=minute)
+        if minute == heard_at_minute:
+            deliver_mqtt_report(coordinator, outlet, reported_at=clock[0], power=minute)
+        refreshed = asyncio.run(refresh_states(coordinator))
+        assert refreshed[outlet.device_id]["online"] is True
+
+    reachable = False
+    clock[0] = start + timedelta(minutes=55)
+    refreshed = asyncio.run(refresh_states(coordinator))
+    assert refreshed[outlet.device_id]["online"] is True
+
+    clock[0] = start + timedelta(minutes=65)
+    refreshed = asyncio.run(refresh_states(coordinator))
+    assert refreshed[outlet.device_id]["online"] is online_at_65
 
 
 def test_device_busy_backs_off_without_marking_offline(monkeypatch) -> None:
@@ -260,20 +603,24 @@ def test_device_busy_backs_off_without_marking_offline(monkeypatch) -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[outlet.device_id]["online"] is True
     assert coordinator._poll_backoff[outlet.device_id][0] == 1
 
     clock[0] = start + timedelta(minutes=5)
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[outlet.device_id]["online"] is True
     failures, until = coordinator._poll_backoff[outlet.device_id]
     assert failures == 2
     assert until > clock[0]
+    assert outlet.device_id not in coordinator._live_reads_failing
 
     clock[0] = start + timedelta(minutes=10)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
     assert reads == 2  # backed off: not read again yet
+
+
+# --- One lock, and tickets across removal ------------------------------------
 
 
 def test_discovery_and_command_readbacks_take_the_live_read_lock(monkeypatch) -> None:
@@ -303,8 +650,7 @@ def test_discovery_and_command_readbacks_take_the_live_read_lock(monkeypatch) ->
     async def scenario() -> None:
         await coordinator._live_read_lock.acquire()
         discovery = asyncio.ensure_future(coordinator._async_refresh_devices())
-        for _ in range(20):
-            await _yield(0)
+        await _let_tasks_run()
         assert reads == []
         coordinator._live_read_lock.release()
         assert await discovery is True
@@ -314,8 +660,7 @@ def test_discovery_and_command_readbacks_take_the_live_read_lock(monkeypatch) ->
         command = asyncio.ensure_future(
             coordinator.async_send_command(outlet.device_id, {"state": "close"})
         )
-        for _ in range(20):
-            await _yield(0)
+        await _let_tasks_run()
         assert commands == [{"state": "close"}]
         assert reads == [outlet.device_id]
         coordinator._live_read_lock.release()
@@ -335,6 +680,7 @@ def test_removing_a_device_clears_its_backoff_and_a_readd_is_polled(monkeypatch)
     coordinator._states[outlet.device_id] = {"online": True, "state": {"state": "open"}}
     coordinator._poll_backoff[outlet.device_id] = (6, now + timedelta(hours=1))
     coordinator._last_good_read[outlet.device_id] = now
+    coordinator._live_reads_failing.add(outlet.device_id)
     hub_devices: list[Device] = []
     reads: list[str] = []
 
@@ -352,12 +698,13 @@ def test_removing_a_device_clears_its_backoff_and_a_readd_is_polled(monkeypatch)
     assert asyncio.run(coordinator._async_refresh_devices()) is True
     assert outlet.device_id not in coordinator._poll_backoff
     assert outlet.device_id not in coordinator._last_good_read
+    assert outlet.device_id not in coordinator._live_reads_failing
 
     hub_devices.append(outlet)
     assert asyncio.run(coordinator._async_refresh_devices()) is True
     assert reads == [outlet.device_id]  # initial read of the re-added device
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert reads == [outlet.device_id, outlet.device_id]
     assert refreshed[outlet.device_id]["state"]["power"] == 2
 
@@ -382,10 +729,11 @@ def test_queued_result_for_a_removed_device_is_discarded(monkeypatch) -> None:
         get_devices=get_devices, get_state=get_state, host="127.0.0.1"
     )
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert outlet.device_id not in refreshed
     assert outlet.device_id not in coordinator._states
+    assert outlet.device_id not in coordinator._last_good_read
 
 
 def test_queued_result_from_before_a_remove_and_readd_is_discarded(monkeypatch) -> None:
@@ -420,7 +768,290 @@ def test_queued_result_from_before_a_remove_and_readd_is_discarded(monkeypatch) 
         get_devices=get_devices, get_state=get_state, host="127.0.0.1"
     )
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert polls == 2
     assert refreshed[sensor.device_id]["state"] == "normal"
+
+
+def test_queued_read_is_not_sent_after_its_device_is_removed_and_added_again(
+    monkeypatch,
+) -> None:
+    """A queued outlet read keeps the generation it was queued with.
+
+    The second outlet is removed and added back while its read waits behind the
+    first outlet's. The old queue entry is dropped without being sent, so the
+    replacement keeps its own initial read, even though the old entry's reply
+    would carry a newer report time.
+    """
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    run_background_tasks(coordinator)
+    first = _outlet("first")
+    second = _outlet("second")
+    hub_devices = [first, second]
+    for device in hub_devices:
+        coordinator._devices[device.device_id] = device
+        coordinator._states[device.device_id] = {"online": True, "state": {"power": 0}}
+    reads: list[str] = []
+
+    async def scenario() -> None:
+        release_first = asyncio.Event()
+
+        async def get_devices() -> list[Device]:
+            return list(hub_devices)
+
+        async def get_state(device: Device) -> dict[str, object]:
+            reads.append(device.device_id)
+            if device.device_id == first.device_id:
+                await release_first.wait()
+                return {"state": {"state": "open", "power": 1}}
+            return {
+                "reportAt": (now + timedelta(seconds=len(reads))).isoformat(),
+                "state": {"state": "open", "power": 10 + len(reads)},
+            }
+
+        coordinator._client = SimpleNamespace(
+            get_devices=get_devices, get_state=get_state, host="127.0.0.1"
+        )
+
+        refresh = asyncio.ensure_future(coordinator._async_update_data())
+        await _let_tasks_run()
+        lane = coordinator._live_lane
+        assert reads == [first.device_id]
+
+        hub_devices.remove(second)
+        assert await coordinator._async_refresh_devices() is True
+        hub_devices.append(second)
+        readd = asyncio.ensure_future(coordinator._async_refresh_devices())
+        await _let_tasks_run()
+        release_first.set()
+        assert await readd is True
+        await lane
+        await refresh
+
+    asyncio.run(scenario())
+
+    assert reads == [first.device_id, second.device_id]
+    assert coordinator.get_state(second.device_id)["state"]["power"] == 12
+
+
+def test_in_flight_reply_for_a_replaced_outlet_extends_no_grace(monkeypatch) -> None:
+    """A reply that arrives after its outlet was removed and added back changes nothing.
+
+    The replacement's own initial read fails, so it is left with an empty
+    placeholder: the old reply is neither applied nor counted toward its grace.
+    """
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    run_background_tasks(coordinator)
+    outlet = _outlet()
+    hub_devices = [outlet]
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._states[outlet.device_id] = {"online": True, "state": {"power": 0}}
+    reads = 0
+
+    async def scenario() -> None:
+        nonlocal reads
+        release_poll = asyncio.Event()
+
+        async def get_devices() -> list[Device]:
+            return list(hub_devices)
+
+        async def get_state(_device: Device) -> dict[str, object]:
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                await release_poll.wait()
+                return {"state": {"state": "open", "power": 7}}
+            raise UNREACHABLE
+
+        coordinator._client = SimpleNamespace(
+            get_devices=get_devices, get_state=get_state, host="127.0.0.1"
+        )
+
+        refresh = asyncio.ensure_future(coordinator._async_update_data())
+        await _let_tasks_run()
+        lane = coordinator._live_lane
+        hub_devices.clear()
+        assert await coordinator._async_refresh_devices() is True
+        hub_devices.append(outlet)
+        readd = asyncio.ensure_future(coordinator._async_refresh_devices())
+        await _let_tasks_run()
+        release_poll.set()
+        await lane
+        await refresh
+        assert await readd is True
+
+    asyncio.run(scenario())
+
+    assert reads == 2
+    assert coordinator.get_state(outlet.device_id) == {}
+    assert outlet.device_id not in coordinator._last_good_read
+    assert outlet.device_id not in coordinator._poll_backoff
+    assert outlet.device_id not in coordinator._live_reads_failing
+
+
+# --- Review follow-ups -------------------------------------------------------
+
+
+def test_failing_outlet_without_cached_state_goes_offline_at_its_deadline(
+    monkeypatch,
+) -> None:
+    """After a restart, a failing outlet known only from the saved contact goes offline.
+
+    Its failed reads keep it online inside the grace period without storing any
+    state, and the deadline still takes it offline once the grace has passed
+    while it is backed off.
+    """
+    start = datetime.now(UTC)
+    clock = _pin_clock(monkeypatch, start)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._contacts[outlet.device_id] = {
+        "at": (start - timedelta(minutes=25)).isoformat(),
+        "source": "mqtt_event",
+    }
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        raise UNREACHABLE
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    for minute in (0, 1):
+        clock[0] = start + timedelta(minutes=minute)
+        assert outlet.device_id not in asyncio.run(refresh_states(coordinator))
+    assert coordinator._poll_backed_off(outlet.device_id)
+
+    clock[0] = start + timedelta(minutes=6)
+    refreshed = asyncio.run(refresh_states(coordinator))
+
+    assert refreshed[outlet.device_id]["online"] is False
+
+
+def test_applied_command_readback_resets_the_poll_backoff(monkeypatch) -> None:
+    """An answered command follow-up read ends the failing streak and its backoff."""
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._states[outlet.device_id] = {"online": True, "state": {"state": "open"}}
+    coordinator._poll_backoff[outlet.device_id] = (4, now + timedelta(minutes=40))
+    coordinator._live_reads_failing.add(outlet.device_id)
+
+    async def set_state(_device: Device, _params: dict) -> dict:
+        return {}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        return {"state": {"state": "close", "power": 1}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, set_state=set_state, host="127.0.0.1"
+    )
+
+    asyncio.run(coordinator.async_send_command(outlet.device_id, {"state": "close"}))
+
+    assert outlet.device_id not in coordinator._poll_backoff
+    assert outlet.device_id not in coordinator._live_reads_failing
+    assert coordinator._last_good_read[outlet.device_id] == now
+
+
+def test_transport_recovery_does_not_resend_to_a_removed_device(monkeypatch) -> None:
+    """A command is not sent again once its device left the hub during recovery."""
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._states[outlet.device_id] = {"online": True, "state": {"state": "open"}}
+    commands: list[dict] = []
+    reads: list[str] = []
+
+    async def get_devices() -> list[Device]:
+        return []
+
+    async def set_state(_device: Device, params: dict) -> dict:
+        commands.append(params)
+        raise TimeoutError
+
+    async def get_state(device: Device) -> dict[str, object]:
+        reads.append(device.device_id)
+        return {"state": {"state": "open"}}
+
+    async def remove_during_recovery_delay(_delay: float) -> None:
+        await coordinator._async_refresh_devices()
+
+    monkeypatch.setattr(
+        "custom_components.yolocal.coordinator.asyncio.sleep", remove_during_recovery_delay
+    )
+    coordinator._client = SimpleNamespace(
+        get_devices=get_devices,
+        get_state=get_state,
+        set_state=set_state,
+        switch_host=lambda: None,
+        host="127.0.0.1",
+    )
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(
+            coordinator._async_send_command_with_transport_recovery(outlet, {"state": "close"})
+        )
+
+    assert commands == [{"state": "close"}]
+    assert reads == []
+
+
+def test_busy_reply_from_a_sensor_is_logged_and_not_backed_off(monkeypatch, caplog) -> None:
+    """020104 backs off only live-read devices; for a sensor it is a logged failure."""
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    sensor = _leak_sensor()
+    coordinator._devices[sensor.device_id] = sensor
+    coordinator._states[sensor.device_id] = {"online": True, "state": "normal"}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        raise BUSY
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    with caplog.at_level("WARNING", logger="custom_components.yolocal.coordinator"):
+        asyncio.run(refresh_states(coordinator))
+
+    assert "getState request failed" in caplog.text
+    assert "error_code=020104" in caplog.text
+    assert sensor.device_id not in coordinator._poll_backoff
+
+
+def test_live_lane_continues_after_one_device_fails_unexpectedly(monkeypatch, caplog) -> None:
+    """An unexpected fault for one outlet is logged and the rest of the pass still runs."""
+    now = datetime.now(UTC)
+    _pin_clock(monkeypatch, now)
+    coordinator = make_coordinator()
+    first = _outlet("first")
+    second = _outlet("second")
+    for device in (first, second):
+        coordinator._devices[device.device_id] = device
+        coordinator._states[device.device_id] = {"online": True, "state": {"power": 0}}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        return {"state": {"state": "open", "power": 6}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    apply_poll_result = coordinator._apply_poll_result
+
+    def fail_for_first(result) -> bool:
+        if result.ticket.device_id == first.device_id:
+            raise RuntimeError("unexpected")
+        return apply_poll_result(result)
+
+    coordinator._apply_poll_result = fail_for_first
+
+    with caplog.at_level("WARNING", logger="custom_components.yolocal.coordinator"):
+        refreshed = asyncio.run(refresh_states(coordinator))
+
+    assert refreshed[second.device_id]["state"]["power"] == 6
+    assert "Failed to refresh YoLink live-read device" in caplog.text

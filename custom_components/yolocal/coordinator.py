@@ -208,22 +208,35 @@ def _went_offline(previous: dict[str, Any], current: dict[str, Any]) -> bool:
     return bool(previous.get("online", True)) and not bool(current.get("online", True))
 
 
-
 @dataclass(slots=True)
-class _PollResult:
-    """One getState poll result, with what the coordinator knew when it started.
+class _ReadTicket:
+    """What the coordinator knew about a device when it asked for its state.
 
-    ``generation`` changes when the device is removed or added again, and
-    ``version`` whenever its cached state changes, so a result that finishes
-    after a newer update, or after the device left, can be told apart.
+    ``generation`` is captured when the read is queued; it changes when the
+    device is removed or added again, so a read queued for the old device is
+    never sent or applied for its replacement. ``version`` is captured when the
+    request is sent; it changes whenever the cached state changes, so a reply
+    without a report time can be told apart from an update that arrived while
+    the request was in flight.
     """
 
     device_id: str
-    state: dict[str, Any] | None
-    status: str  # "ok", "unreachable", "busy" or "error"
-    authoritative: bool
     generation: int
-    version: int
+    version: int = 0
+
+
+class _StaleReadError(Exception):
+    """A queued read was dropped before it was sent: its device left or came back."""
+
+
+@dataclass(slots=True)
+class _PollResult:
+    """One getState poll result and the ticket it was read under."""
+
+    ticket: _ReadTicket
+    state: dict[str, Any] | None
+    status: str  # "ok", "unreachable", "busy", "error" or "stale"
+    authoritative: bool
 
 
 class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -278,15 +291,22 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._battery_device_ids: set[str] = set()
         self._poll_backoff: dict[str, tuple[int, datetime]] = {}
         self._live_read_lock = asyncio.Lock()
-        # Last successful live read per device. It defers an offline decision
-        # within the grace period but is never recorded as proof of radio
-        # contact, because the hub may have answered from its cache.
+        # Last accepted, non-empty live read per device. It can defer an offline
+        # decision, but only for a bounded time (see _offline_deadline_base), and
+        # it is never recorded as proof of radio contact, because the hub may
+        # have answered from its cache.
         self._last_good_read: dict[str, datetime] = {}
+        # When the coordinator started tracking each device. It bounds the grace
+        # that reads give a device that has never been heard from.
+        self._tracking_started: dict[str, datetime] = {}
+        # Live-read devices whose latest read was unanswered (000201). Only these
+        # are taken offline by the silence deadline; a device whose latest read
+        # was accepted keeps the reply's availability, like any other device.
+        self._live_reads_failing: set[str] = set()
         self._state_versions: dict[str, int] = {}
         self._device_generations: dict[str, int] = {}
         self._version_counter = itertools.count(1)
         self._live_lane: asyncio.Task[None] | Any | None = None
-        self._defer_live_reads = False
         self._contact_store: Store[dict[str, Any]] = Store(
             hass,
             CONTACT_STORE_VERSION,
@@ -606,6 +626,34 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         merged = self._apply_contact_record(device_id, merged)
         return self._battery_liveness_state(device_id, merged, current_state)
 
+    def _apply_command_readback(
+        self, device: Device, ticket: _ReadTicket, raw_state: dict[str, Any]
+    ) -> bool:
+        """Apply a command follow-up read under the same guards as polling.
+
+        Nothing is applied for a stale ticket or an empty live-read reply, and
+        the cached state wins over a reply that is older or was superseded
+        while in flight. Returns whether the reply was applied.
+        """
+        device_id = device.device_id
+        if not self._ticket_is_current(ticket):
+            return False
+        if not raw_state and self._live_read_grace(device_id) is not None:
+            return False
+        incoming_state = self._normalize_http_state(raw_state, device)
+        current_state = self._states.get(device_id, {})
+        if self._reply_is_superseded(ticket, incoming_state) or self._is_older_report(
+            current_state, incoming_state
+        ):
+            _LOGGER.debug(
+                "Keeping newer state for %s over a command follow-up read", device_id
+            )
+            return False
+        merged = self._merge_command_http_state(device_id, incoming_state)
+        self._note_answered_read(device_id, incoming_state)
+        self._update_device_state(device_id, merged)
+        return True
+
     def _mqtt_contact_identity(self, event: DeviceEvent) -> str | None:
         """Return the durable identity of an event, when the hub supplies one."""
         msgid = event.raw.get("msgid")
@@ -691,6 +739,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         await self._async_load_contact_state()
         devices = await self._client.get_devices()
         self._devices = {d.device_id: d for d in devices}
+        now = dt_util.utcnow()
+        self._tracking_started = dict.fromkeys(self._devices, now)
         self._prune_contact_state(set(self._devices))
         self._remove_stale_registry_devices(set(self._devices))
 
@@ -706,9 +756,6 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 self._async_state_refresh_loop(),
                 "yolocal_state_refresh",
             )
-        # The first refresh runs while Home Assistant starts; it must not wait
-        # for the hub's radio queue.
-        self._defer_live_reads = True
 
     async def _fetch_all_states(self) -> None:
         """Fetch current state for all devices via HTTP API."""
@@ -718,48 +765,34 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Refresh device state from the hub and merge it into the cache.
 
         Cached reads (the hub answers sensors from its report cache) run
-        concurrently and are applied as soon as they return. Live reads, which
-        the hub answers over the radio one query at a time, run one after
-        another in a single lane and each result is applied when it arrives, so
-        cached updates never wait for the radio queue. The first refresh after
-        setup does not wait for the live lane at all, so Home Assistant startup
-        is not held up by it.
+        concurrently and are applied before this returns. Live reads, which the
+        hub answers over the radio one query at a time, run in a background lane
+        that applies and announces each result as it arrives. A refresh never
+        waits for that lane: offline deadlines are checked first, and the next
+        refresh's cached reads run on time even while the lane is still busy.
+        Each read takes its ticket here, when it is queued.
         """
-        defer_live = self._defer_live_reads
-        self._defer_live_reads = False
-        cached_devices: list[Device] = []
-        live_devices: list[Device] = []
+        self._enforce_live_read_deadlines()
+        cached_reads: list[tuple[Device, _ReadTicket]] = []
+        live_reads: list[tuple[Device, _ReadTicket]] = []
         for device_id, device in self._devices.items():
             if device.device_type not in LIVE_READ_OFFLINE_GRACE:
-                cached_devices.append(device)
+                cached_reads.append((device, self._queue_read(device_id)))
             elif not self._poll_backed_off(device_id):
-                live_devices.append(device)
-
-        live_task: asyncio.Future[None] | None = None
-        if live_devices and not self._live_lane_running():
-            live_reads = self._async_run_live_reads(live_devices)
-            if defer_live:
-                self._live_lane = self._create_background_task(
-                    live_reads, "yolocal_live_reads"
-                )
-            else:
-                live_task = asyncio.ensure_future(live_reads)
-                self._live_lane = live_task
+                live_reads.append((device, self._queue_read(device_id)))
+        if live_reads and not self._live_lane_running():
+            self._live_lane = self._create_background_task(
+                self._async_run_live_reads(live_reads), "yolocal_live_reads"
+            )
 
         results = await asyncio.gather(
             *(
-                self._async_refresh_device_state(device.device_id, device)
-                for device in cached_devices
+                self._async_refresh_device_state(device, ticket)
+                for device, ticket in cached_reads
             )
         )
         for result in results:
             self._apply_poll_result(result)
-        if live_task is not None:
-            if results:
-                self.async_set_updated_data(self._states.copy())
-            await live_task
-
-        self._enforce_live_read_deadlines()
         return self._states.copy()
 
     def _live_lane_running(self) -> bool:
@@ -767,31 +800,79 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         lane = self._live_lane
         return lane is not None and not lane.done()
 
-    async def _async_run_live_reads(self, devices: list[Device]) -> None:
-        """Read live-read devices one at a time, applying each result at once."""
+    async def _async_run_live_reads(
+        self, reads: list[tuple[Device, _ReadTicket]]
+    ) -> None:
+        """Read live-read devices one at a time, applying and announcing each result."""
         try:
-            for device in devices:
-                if self._shutdown:
-                    return
-                if device.device_id not in self._devices or self._poll_backed_off(
-                    device.device_id
+            for device, ticket in reads:
+                if not self._ticket_is_current(ticket) or self._poll_backed_off(
+                    ticket.device_id
                 ):
                     continue
-                result = await self._async_refresh_device_state(device.device_id, device)
-                if self._apply_poll_result(result):
-                    self.async_set_updated_data(self._states.copy())
+                try:
+                    result = await self._async_refresh_device_state(device, ticket)
+                    if self._apply_poll_result(result):
+                        self.async_set_updated_data(self._states.copy())
+                except Exception:
+                    # One device's fault must not skip the rest of the pass.
+                    _LOGGER.warning(
+                        "Failed to refresh YoLink live-read device %s",
+                        device.name,
+                        exc_info=True,
+                    )
         finally:
             self._live_lane = None
 
+    async def _async_stop_live_lane(self) -> None:
+        """Cancel the live lane and wait until it has stopped."""
+        lane = self._live_lane
+        self._live_lane = None
+        if lane is None:
+            return
+        lane.cancel()
+        if isinstance(lane, asyncio.Future):
+            # wait() neither raises the lane's CancelledError nor swallows a
+            # cancellation of the caller.
+            await asyncio.wait([lane])
+
+    def _queue_read(self, device_id: str) -> _ReadTicket:
+        """Take the ticket for a read of a device that is being queued now."""
+        return _ReadTicket(device_id, self._device_generations.get(device_id, 0))
+
+    def _ticket_is_current(self, ticket: _ReadTicket) -> bool:
+        """Return whether a read may still be sent, or its reply applied, at all."""
+        return (
+            not self._shutdown
+            and ticket.device_id in self._devices
+            and self._device_generations.get(ticket.device_id, 0) == ticket.generation
+        )
+
+    def _reply_is_superseded(
+        self, ticket: _ReadTicket, incoming_state: dict[str, Any]
+    ) -> bool:
+        """Return whether a newer update arrived while a reply was in flight.
+
+        Only replies without a report time are judged this way; they cannot be
+        ordered against that update, so the update wins.
+        """
+        return (
+            _parse_timestamp(incoming_state.get("reportAt")) is None
+            and self._state_versions.get(ticket.device_id, 0) != ticket.version
+        )
+
     def _apply_poll_result(self, result: _PollResult) -> bool:
-        """Merge one poll result into the cache; return whether the state changed."""
-        device_id = result.device_id
-        if (
-            device_id not in self._devices
-            or self._device_generations.get(device_id, 0) != result.generation
-        ):
+        """Merge one poll result into the cache; return whether the state changed.
+
+        A result read under a stale ticket changes nothing: not the state, the
+        backoff, nor the offline grace.
+        """
+        ticket = result.ticket
+        device_id = ticket.device_id
+        if result.status == "stale" or not self._ticket_is_current(ticket):
             _LOGGER.debug(
-                "Discarding getState for %s: the device was removed or added again",
+                "Discarding getState for %s: it was removed, added again, "
+                "or YoLink is stopping",
                 device_id,
             )
             return False
@@ -802,6 +883,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return False
         if result.status == "unreachable":
             self._note_poll_failure(device_id)
+            if self._live_read_grace(device_id) is not None:
+                self._live_reads_failing.add(device_id)
             if not self._poll_failure_marks_offline(device_id, current_state):
                 last_contact = self._offline_deadline_base(device_id, current_state)
                 _LOGGER.debug(
@@ -820,14 +903,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         incoming_state = result.state
         if result.status != "ok" or incoming_state is None:
             return False
-
-        self._poll_backoff.pop(device_id, None)
-        if (
-            _parse_timestamp(incoming_state.get("reportAt")) is None
-            and self._state_versions.get(device_id, 0) != result.version
-        ):
-            # A reply without a report time cannot be ordered against the update
-            # that arrived while it was queued, so the newer update wins.
+        if not result.authoritative and self._live_read_grace(device_id) is not None:
+            # An empty reply says nothing about a live-read device; applying the
+            # injected online flag would revive it without evidence.
+            _LOGGER.debug("Ignoring empty getState for %s", device_id)
+            return False
+        if self._reply_is_superseded(ticket, incoming_state):
             _LOGGER.debug(
                 "Discarding timestamp-free getState for %s: a newer update arrived",
                 device_id,
@@ -856,6 +937,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._record_th_measurements(device_id, merged)
         self._record_report_contact(device_id, merged)
         merged = self._apply_contact_record(device_id, merged)
+        self._note_answered_read(device_id, incoming_state)
         refreshed = self._battery_liveness_state(device_id, merged, current_state)
         self._store_state(device_id, refreshed)
         if (
@@ -882,26 +964,40 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     async def _async_read_state(
         self,
         device: Device,
+        ticket: _ReadTicket,
         attempts: int = 3,
     ) -> dict[str, Any] | None:
-        """Read getState, taking the live-read lock for radio-answered devices.
+        """Send getState under a ticket; live reads take the shared lock first.
 
         Every live read (polling, discovery and command follow-ups) goes through
-        the same lock, because the hub answers those queries one at a time.
+        the same lock, because the hub answers those queries one at a time. The
+        ticket is checked when the read's turn comes, so a read queued for a
+        device that has since left or come back is never sent, and the state
+        version is captured just before the request goes out.
+
+        Raises _StaleReadError when the read was dropped instead of sent.
         """
-        retry_args: dict[str, int] = {} if attempts == 3 else {"attempts": attempts}
         if device.device_type not in LIVE_READ_OFFLINE_GRACE:
-            return await self._async_get_state_with_retry(device, **retry_args)
+            return await self._async_send_read(device, ticket, attempts)
         async with self._live_read_lock:
-            state = await self._async_get_state_with_retry(device, **retry_args)
-        if state is not None:
-            self._last_good_read[device.device_id] = dt_util.utcnow()
-        return state
+            return await self._async_send_read(device, ticket, attempts)
+
+    async def _async_send_read(
+        self, device: Device, ticket: _ReadTicket, attempts: int
+    ) -> dict[str, Any] | None:
+        """Send one ticketed getState (with its retries) if the ticket is current."""
+        if not self._ticket_is_current(ticket):
+            raise _StaleReadError(ticket.device_id)
+        ticket.version = self._state_versions.get(ticket.device_id, 0)
+        if attempts == 3:
+            return await self._async_get_state_with_retry(device)
+        return await self._async_get_state_with_retry(device, attempts=attempts)
 
     async def _async_refresh_device_state(
         self,
-        device_id: str,
         device: Device,
+        ticket: _ReadTicket,
+        attempts: int = 3,
     ) -> _PollResult:
         """Fetch one device state and return it with reliability flags.
 
@@ -909,20 +1005,21 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         ``_normalize_http_state`` always injects ``online``, so emptiness is only
         observable on the raw payload, never on the normalized one.
         """
-        generation = self._device_generations.get(device_id, 0)
-        version = self._state_versions.get(device_id, 0)
+        device_id = device.device_id
 
         def result(
             state: dict[str, Any] | None, status: str, authoritative: bool = False
         ) -> _PollResult:
-            return _PollResult(device_id, state, status, authoritative, generation, version)
+            return _PollResult(ticket, state, status, authoritative)
 
         try:
-            state = await self._async_read_state(device)
+            state = await self._async_read_state(device, ticket, attempts)
             if state is None:
                 return result(None, "unreachable")
+        except _StaleReadError:
+            return result(None, "stale")
         except ApiError as err:
-            if err.code == DEVICE_BUSY:
+            if err.code == DEVICE_BUSY and device.device_type in LIVE_READ_OFFLINE_GRACE:
                 return result(None, "busy")
             self._log_get_state_failure(device_id, device, err)
             return result(None, "error")
@@ -1034,29 +1131,40 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device: Device,
         params: dict[str, Any],
     ) -> dict[str, Any]:
-        """Send a command, recovering one ambiguous transport failure."""
+        """Send a command, recovering one ambiguous transport failure.
+
+        After a timeout the command may or may not have reached the device. It
+        is sent again only when the newest state does not show it, whether that
+        state came from the follow-up read or from an update (such as MQTT) that
+        arrived after the command went out and superseded the read.
+        """
+        device_id = device.device_id
+        version_at_send = self._state_versions.get(device_id, 0)
         try:
             return await self._async_set_state_with_retry(device, params)
         except (TimeoutError, aiohttp.ClientConnectionError) as err:
             if hasattr(self._client, "switch_host"):
                 self._client.switch_host()
             await asyncio.sleep(SET_STATE_TRANSPORT_RETRY_DELAY)
+            ticket = self._queue_read(device_id)
             try:
-                state = await self._async_read_state(device, attempts=1)
+                state = await self._async_read_state(device, ticket, attempts=1)
                 if state is not None:
-                    normalized_state = self._normalize_http_state(state, device)
-                    normalized_state = self._merge_command_http_state(
-                        device.device_id, normalized_state
-                    )
-                    self._update_device_state(device.device_id, normalized_state)
-                    if self._state_matches_command(normalized_state, params):
-                        return {}
+                    self._apply_command_readback(device, ticket, state)
+            except _StaleReadError:
+                # The device left the hub or YoLink is stopping: do not resend.
+                raise err from None
             except Exception:
                 _LOGGER.debug(
                     "Failed to verify state after transport error for %s",
                     device.name,
                     exc_info=True,
                 )
+            state_changed = self._state_versions.get(device_id, 0) != version_at_send
+            if state_changed and self._state_matches_command(
+                self._states.get(device_id, {}), params
+            ):
+                return {}
 
             try:
                 return await self._async_set_state_with_retry(device, params, attempts=1)
@@ -1100,17 +1208,17 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     async def async_shutdown(self) -> None:
         """Shut down the coordinator."""
         self._shutdown = True
-        if self._contact_store_enabled:
-            await self._contact_store.async_save(self._contact_store_data())
+        # Stop polling before the final save. The live lane is awaited, not just
+        # cancelled, so it cannot apply or announce a result during the save.
         if self._discovery_task:
             self._discovery_task.cancel()
             self._discovery_task = None
         if self._state_refresh_task:
             self._state_refresh_task.cancel()
             self._state_refresh_task = None
-        if self._live_lane is not None:
-            self._live_lane.cancel()
-            self._live_lane = None
+        await self._async_stop_live_lane()
+        if self._contact_store_enabled:
+            await self._contact_store.async_save(self._contact_store_data())
         if self._reconnect_task:
             self._reconnect_task.cancel()
             self._reconnect_task = None
@@ -1240,6 +1348,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     @callback
     def _on_device_event(self, event: DeviceEvent) -> None:
         """Handle a device event from MQTT."""
+        if self._shutdown:
+            # The final save has started or finished; nothing changes after it.
+            return
         device_id = event.device_id
         device = self._devices.get(device_id)
         if device is None:
@@ -1570,45 +1681,74 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         Devices answered from the hub's cache go offline at once. A live-read
         device goes offline only when it has also been silent for its grace
-        period; otherwise its reports keep it available.
+        period, or when there is no contact or accepted read to measure from.
         """
-        device = self._devices.get(device_id)
-        grace = LIVE_READ_OFFLINE_GRACE.get(device.device_type) if device else None
+        grace = self._live_read_grace(device_id)
         if grace is None:
             return True
         base = self._offline_deadline_base(device_id, state)
         return base is None or dt_util.utcnow() - base > grace
+
+    def _live_read_grace(self, device_id: str) -> timedelta | None:
+        """Return the offline grace period of a live-read device, else None."""
+        device = self._devices.get(device_id)
+        return LIVE_READ_OFFLINE_GRACE.get(device.device_type) if device else None
+
+    def _note_answered_read(self, device_id: str, incoming_state: dict[str, Any]) -> None:
+        """Record that a live-read device answered a read that was applied.
+
+        Callers pass only applied, non-empty replies: a discarded, older or
+        empty reply never resets the backoff, ends a failing streak or extends
+        the grace. A reply reporting the device offline resets the backoff and
+        ends the streak without extending the grace.
+        """
+        if self._live_read_grace(device_id) is None:
+            return
+        self._poll_backoff.pop(device_id, None)
+        self._live_reads_failing.discard(device_id)
+        if incoming_state.get("online") is False:
+            return
+        now = dt_util.utcnow()
+        self._tracking_started.setdefault(device_id, now)
+        self._last_good_read[device_id] = now
 
     def _offline_deadline_base(
         self, device_id: str, state: dict[str, Any]
     ) -> datetime | None:
         """Return when a live-read device's offline grace period started.
 
-        That is its newest radio contact, or its last successful live read if
-        that is newer. A successful read only defers the decision; it is never
-        stored as contact, since the hub may have answered from its cache.
+        That is its newest radio contact, or its last accepted read if that is
+        newer. A read is not proof of contact (the hub may have answered from
+        its cache), so reads can move the start at most one grace period past
+        the newest contact, or past when tracking started for a device never
+        heard from: reads alone keep a silent device available for at most
+        twice its grace period. Returns None with no contact and no read.
         """
-        candidates = (self._latest_contact(device_id, state), self._last_good_read.get(device_id))
-        return max((c for c in candidates if c is not None), default=None)
+        contact = self._latest_contact(device_id, state)
+        read = self._last_good_read.get(device_id)
+        grace = self._live_read_grace(device_id)
+        if read is not None and grace is not None:
+            anchor = contact if contact is not None else self._tracking_started.get(device_id)
+            if anchor is not None:
+                read = min(read, anchor + grace)
+        return max((c for c in (contact, read) if c is not None), default=None)
 
     def _enforce_live_read_deadlines(self) -> None:
-        """Mark silent live-read devices offline, whether or not they were polled.
+        """Take silent live-read devices with failing reads offline.
 
-        A backed-off device is not read, so a failed read alone cannot be what
-        takes it offline: once its grace period has passed with no contact and
-        no successful read, it goes offline here.
+        This runs at the start of every refresh and never waits for the live
+        lane, so a device that is backed off, or still waiting behind other
+        live reads, goes offline on time.
         """
-        now = dt_util.utcnow()
-        for device_id, device in self._devices.items():
-            grace = LIVE_READ_OFFLINE_GRACE.get(device.device_type)
-            state = self._states.get(device_id)
-            if grace is None or not state or state.get("online") is False:
+        for device_id in list(self._live_reads_failing):
+            # After a restart a failing device may have no cached state yet.
+            state = self._states.get(device_id, {})
+            if state.get("online") is False:
                 continue
-            base = self._offline_deadline_base(device_id, state)
-            if base is None or now - base <= grace:
+            # The same rule as another failed read, without sending one.
+            if not self._poll_failure_marks_offline(device_id, state):
                 continue
-            refreshed = self._mark_unreachable(device_id, state)
-            self._store_state(device_id, refreshed)
+            self._store_state(device_id, self._mark_unreachable(device_id, state))
             self._log_device_unavailable(device_id, "deadline", "silence", state)
 
     def _latest_contact(self, device_id: str, state: dict[str, Any]) -> datetime | None:
@@ -1951,17 +2091,25 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._logged_stale_offline_reports.pop(device_id, None)
             self._remove_device_from_registry(device_id)
 
+        now = dt_util.utcnow()
         for device in added_devices:
             self._forget_device_polling(device.device_id)
-            try:
-                state = await self._async_read_state(device, attempts=1)
-            except Exception:
-                state = None
-            if state is None:
+            self._tracking_started[device.device_id] = now
+
+        for device in added_devices:
+            # The initial read is applied like a poll result, so an MQTT update
+            # that arrives while it waits for the live-read lock is kept.
+            ticket = self._queue_read(device.device_id)
+            result = await self._async_refresh_device_state(device, ticket, attempts=1)
+            if result.status == "stale":
+                continue
+            if result.status in ("unreachable", "busy"):
+                # Other failures were already logged with their details.
                 _LOGGER.warning("Failed to get initial state for %s", device.name)
+            elif result.status == "ok" and self._apply_poll_result(result):
+                continue
+            if self._ticket_is_current(ticket) and device.device_id not in self._states:
                 self._store_state(device.device_id, {})
-            else:
-                self._store_state(device.device_id, self._normalize_http_state(state, device))
 
         for listener in list(self._device_registry_listeners):
             try:
@@ -1980,6 +2128,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         self._poll_backoff.pop(device_id, None)
         self._last_good_read.pop(device_id, None)
+        self._tracking_started.pop(device_id, None)
+        self._live_reads_failing.discard(device_id)
         self._state_versions.pop(device_id, None)
         self._device_generations[device_id] = self._device_generations.get(device_id, 0) + 1
 
@@ -2120,14 +2270,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
         result = await self._async_send_command_with_transport_recovery(device, params)
+        ticket = self._queue_read(device_id)
         try:
-            state = await self._async_read_state(device)
+            state = await self._async_read_state(device, ticket)
             if state is not None:
-                normalized_state = self._normalize_http_state(state, device)
-                self._update_device_state(
-                    device_id,
-                    self._merge_command_http_state(device_id, normalized_state),
-                )
+                self._apply_command_readback(device, ticket, state)
+        except _StaleReadError:
+            _LOGGER.debug(
+                "Skipped the follow-up read for %s: it left the hub or YoLink is stopping",
+                device.name,
+            )
         except Exception:
             _LOGGER.warning(
                 "Failed to refresh state after command for %s",
