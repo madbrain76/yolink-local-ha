@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import Device
 from .coordinator import NO_BATTERY_SENTINEL, YoLocalCoordinator
 from .entity import YoLocalEntity, async_setup_device_entities
 
@@ -27,6 +28,53 @@ DEVICE_TYPE_TO_ON_STATE = {
     "MotionSensor": "alert",
     "VibrationSensor": "alert",
 }
+
+# WaterMeterController alarm flags differ by model. The YS5018-UC set comes from
+# captures/devices/WaterMeterController-2; other models keep the YS5009-UC set.
+WATER_METER_ALARMS: tuple[tuple[str, str], ...] = (
+    ("leak", "Leak alarm"),
+    ("overrunAmount24H", "Daily amount alarm"),
+    ("overrunDurationOnce", "Duration alarm"),
+    ("overrunTimes24H", "Daily usage count alarm"),
+    ("reminder", "Reminder alarm"),
+    ("valveError", "Valve error"),
+)
+YS5018_WATER_METER_ALARMS: tuple[tuple[str, str], ...] = (
+    ("leak", "Leak alarm"),
+    ("amountOverrun", "Amount overrun alarm"),
+    ("durationOverrun", "Duration overrun alarm"),
+    ("openReminder", "Open reminder alarm"),
+    ("reminder", "Reminder alarm"),
+    ("highTemp", "High temperature alarm"),
+    ("lowTemp", "Low temperature alarm"),
+    ("highFlowRate", "High flow rate alarm"),
+    ("lowFlowRate", "Low flow rate alarm"),
+)
+# YS5009-UC alarm rows an earlier release created on a YS5018-UC, which never
+# reports them. Retired only once the hub identifies the device as a YS5018-UC.
+YS5018_RETIRABLE_ALARM_SUFFIXES = tuple(
+    f"_alarm_{alarm_type}"
+    for alarm_type, _name in WATER_METER_ALARMS
+    if alarm_type not in {alarm for alarm, _name in YS5018_WATER_METER_ALARMS}
+)
+
+
+def retirable_alarm_suffixes(device: Device) -> tuple[str, ...]:
+    """Return the alarm rows to retire for a device: only on an identified YS5018-UC."""
+    if (
+        device.device_type == "WaterMeterController"
+        and device.model is not None
+        and device.model.startswith("YS5018")
+    ):
+        return YS5018_RETIRABLE_ALARM_SUFFIXES
+    return ()
+
+
+def water_meter_alarms(model: str | None) -> tuple[tuple[str, str], ...]:
+    """Return the alarm flags a WaterMeterController model reports."""
+    if model is not None and model.startswith("YS5018"):
+        return YS5018_WATER_METER_ALARMS
+    return WATER_METER_ALARMS
 
 
 async def async_setup_entry(
@@ -83,14 +131,7 @@ async def async_setup_entry(
             entities.append(YoLocalMotionLEDSensor(coordinator, device))
         elif device.device_type == "WaterMeterController":
             entities.append(YoLocalWaterFlowSensor(coordinator, device))
-            for alarm_type, alarm_name in (
-                ("leak", "Leak alarm"),
-                ("overrunAmount24H", "Daily amount alarm"),
-                ("overrunDurationOnce", "Duration alarm"),
-                ("overrunTimes24H", "Daily usage count alarm"),
-                ("reminder", "Reminder alarm"),
-                ("valveError", "Valve error"),
-            ):
+            for alarm_type, alarm_name in water_meter_alarms(device.model):
                 entities.append(
                     YoLocalWaterMeterAlarmSensor(
                         coordinator, device, alarm_type, alarm_name
@@ -98,7 +139,14 @@ async def async_setup_entry(
                 )
         return entities
 
-    await async_setup_device_entities(hass, entry, async_add_entities, build_entities)
+    await async_setup_device_entities(
+        hass,
+        entry,
+        async_add_entities,
+        build_entities,
+        retirable_suffixes=retirable_alarm_suffixes,
+        retire_domain="binary_sensor",
+    )
 
 
 class YoLocalBinarySensor(YoLocalEntity, BinarySensorEntity):

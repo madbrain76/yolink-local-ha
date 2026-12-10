@@ -20,6 +20,8 @@ from .coordinator import STALE_REPORT_AGE, YoLocalCoordinator, device_contact_ti
 
 EntityBuilder = Callable[[YoLocalCoordinator, Device], Iterable[Entity]]
 EntityRefreshNeeded = Callable[[YoLocalCoordinator, Device, list[Entity]], bool]
+# Unique ID suffixes to retire, for every device or chosen per device.
+RetirableSuffixes = tuple[str, ...] | Callable[[Device], tuple[str, ...]]
 
 
 async def async_setup_device_entities(
@@ -28,9 +30,14 @@ async def async_setup_device_entities(
     async_add_entities: AddEntitiesCallback,
     build_entities: EntityBuilder,
     refresh_needed: EntityRefreshNeeded | None = None,
-    retirable_suffixes: tuple[str, ...] = (),
+    retirable_suffixes: RetirableSuffixes = (),
+    retire_domain: str | None = None,
 ) -> None:
-    """Set up entities that follow the YoLink dynamic device registry."""
+    """Set up entities that follow the YoLink dynamic device registry.
+
+    ``retire_domain`` limits retirement to registry rows of that entity domain,
+    so one platform never removes another platform's row with the same unique ID.
+    """
     coordinator: YoLocalCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities_by_device_id: dict[str, list[Entity]] = {}
 
@@ -101,7 +108,9 @@ async def async_setup_device_entities(
         coordinator.register_device_registry_listener(handle_registry_change)
     )
     add_devices(coordinator.devices.values())
-    _retire_orphan_entities(hass, entry, coordinator, build_entities, retirable_suffixes)
+    _retire_orphan_entities(
+        hass, entry, coordinator, build_entities, retirable_suffixes, retire_domain
+    )
     if refresh_needed is not None:
         entry.async_on_unload(
             coordinator.async_add_listener(
@@ -115,7 +124,8 @@ def _retire_orphan_entities(
     entry: ConfigEntry,
     coordinator: YoLocalCoordinator,
     build_entities: EntityBuilder,
-    retirable_suffixes: tuple[str, ...],
+    retirable_suffixes: RetirableSuffixes,
+    retire_domain: str | None = None,
 ) -> None:
     """Delete registry rows for diagnostics the hub does not support.
 
@@ -133,14 +143,22 @@ def _retire_orphan_entities(
         rows = list(getattr(registry, "entities", {}).values())
     removed: list[str] = []
     for device in coordinator.devices.values():
+        suffixes = (
+            retirable_suffixes(device)
+            if callable(retirable_suffixes)
+            else retirable_suffixes
+        )
+        if not suffixes:
+            continue
+        retirable = {f"{device.device_id}{suffix}" for suffix in suffixes}
         wanted = {entity.unique_id for entity in build_entities(coordinator, device)}
         for row in rows:
             unique_id = getattr(row, "unique_id", None)
-            if not unique_id or unique_id in wanted:
+            if not unique_id or unique_id in wanted or unique_id not in retirable:
                 continue
-            if unique_id not in {
-                f"{device.device_id}{suffix}" for suffix in retirable_suffixes
-            }:
+            if retire_domain is not None and (
+                str(getattr(row, "entity_id", "")).partition(".")[0] != retire_domain
+            ):
                 continue
             registry.async_remove(row.entity_id)
             removed.append(row.entity_id)

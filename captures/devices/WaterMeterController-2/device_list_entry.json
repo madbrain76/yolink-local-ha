@@ -1,0 +1,18 @@
+{
+  "captured_at": "2026-12-01T03:44:24.430738+00:00",
+  "device_id": "WaterMeterController-2",
+  "device_name": "WaterMeterController-2",
+  "display_type": "WaterMeterController",
+  "env_name": "YOLINK_MYNEWDEV_SERIAL",
+  "raw_type": "WaterMeterController",
+  "request": {
+    "method": "Home.getDeviceList"
+  },
+  "device": {
+    "deviceId": "WaterMeterController-2",
+    "name": "WaterMeterController-2",
+    "token": "REDACTED",
+    "type": "WaterMeterController",
+    "appEui": "REDACTED"
+  }
+}
