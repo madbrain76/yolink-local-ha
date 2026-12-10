@@ -73,13 +73,20 @@ def test_ys5018_integer_daily_usage_reads_amount_only() -> None:
     assert f"{device.device_id}_dailyUsage_times" not in readings
 
 
-def _replay_flowsmart_report(coordinator, name: str) -> None:
-    """Feed one captured YS5018-UC MQTT report through the real payload parser."""
+def _replay_flowsmart_report(coordinator, monkeypatch, name: str) -> None:
+    """Feed one captured YS5018-UC MQTT report through the real payload parser.
+
+    The clock is pinned to the moment the report was captured, so the report is
+    as fresh as it was live and the replay does not age out of the report window.
+    """
     capture = json.loads((CAPTURES / "WaterMeterController-2" / name).read_text())
+    now = datetime.fromisoformat(capture["captured_at"]).astimezone(UTC)
+    monkeypatch.setattr("custom_components.yolocal.coordinator.dt_util.utcnow", lambda: now)
+    monkeypatch.setattr("custom_components.yolocal.coordinator.monotonic", lambda: now.timestamp())
     coordinator._on_device_event(DeviceEvent.from_payload(capture["mqtt_payload"]))
 
 
-def test_ys5018_flow_reports_replay() -> None:
+def test_ys5018_flow_reports_replay(monkeypatch) -> None:
     """Replay the faucet capture: baseline, flow start, flow rate, stop, second stop.
 
     Every report is a full payload (unit, step factor and alarms included), and
@@ -92,7 +99,7 @@ def test_ys5018_flow_reports_replay() -> None:
     coordinator._devices[device.device_id] = device
     flow = YoLocalWaterFlowSensor(coordinator, device)
 
-    _replay_flowsmart_report(coordinator, "mqtt_0001.json")
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
     readings = {
         entity._attr_unique_id: entity
         for entity in build_sensor_entities(coordinator, device)
@@ -109,16 +116,16 @@ def test_ys5018_flow_reports_replay() -> None:
     assert flow.is_on is False
     assert values() == pytest.approx((259863.3, 1.6, 461.0))
 
-    _replay_flowsmart_report(coordinator, "mqtt_0002.json")
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0002.json")
     assert flow.is_on is True
-    _replay_flowsmart_report(coordinator, "mqtt_0003.json")
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0003.json")
     assert flow.is_on is True
 
-    _replay_flowsmart_report(coordinator, "mqtt_0004.json")
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0004.json")
     assert flow.is_on is False
     assert values() == pytest.approx((259864.4, 1.1, 462.1))
 
-    _replay_flowsmart_report(coordinator, "mqtt_0010.json")
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0010.json")
     assert values() == pytest.approx((259866.4, 2.0, 464.1))
     assert f"{device.device_id}_dailyUsage_times" not in readings
 
