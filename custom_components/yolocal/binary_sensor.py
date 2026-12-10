@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import Device
 from .coordinator import NO_BATTERY_SENTINEL, YoLocalCoordinator
 from .entity import YoLocalEntity, async_setup_device_entities
 
@@ -49,12 +50,24 @@ YS5018_WATER_METER_ALARMS: tuple[tuple[str, str], ...] = (
     ("highFlowRate", "High flow rate alarm"),
     ("lowFlowRate", "Low flow rate alarm"),
 )
-# Rows a model never reports, retired when an earlier release created them.
-WATER_METER_RETIRABLE_SUFFIXES = tuple(
+# YS5009-UC alarm rows an earlier release created on a YS5018-UC, which never
+# reports them. Retired only once the hub identifies the device as a YS5018-UC.
+YS5018_RETIRABLE_ALARM_SUFFIXES = tuple(
     f"_alarm_{alarm_type}"
-    for alarm_type, _name in WATER_METER_ALARMS + YS5018_WATER_METER_ALARMS
-    if alarm_type not in {"leak", "reminder"}
+    for alarm_type, _name in WATER_METER_ALARMS
+    if alarm_type not in {alarm for alarm, _name in YS5018_WATER_METER_ALARMS}
 )
+
+
+def retirable_alarm_suffixes(device: Device) -> tuple[str, ...]:
+    """Return the alarm rows to retire for a device: only on an identified YS5018-UC."""
+    if (
+        device.device_type == "WaterMeterController"
+        and device.model is not None
+        and device.model.startswith("YS5018")
+    ):
+        return YS5018_RETIRABLE_ALARM_SUFFIXES
+    return ()
 
 
 def water_meter_alarms(model: str | None) -> tuple[tuple[str, str], ...]:
@@ -131,7 +144,8 @@ async def async_setup_entry(
         entry,
         async_add_entities,
         build_entities,
-        retirable_suffixes=WATER_METER_RETIRABLE_SUFFIXES,
+        retirable_suffixes=retirable_alarm_suffixes,
+        retire_domain="binary_sensor",
     )
 
 

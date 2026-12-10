@@ -246,6 +246,76 @@ def test_ys5018_retires_alarm_rows_it_never_reports() -> None:
     assert {f"binary_sensor.toilet_{alarm.lower()}" for alarm in stale} <= remaining
 
 
+def test_alarm_rows_survive_when_the_model_is_unknown() -> None:
+    """Without model metadata nothing is retired: the device may be a YS5018-UC."""
+    stale = ("overrunAmount24H", "valveError", "highTemp", "amountOverrun")
+    _devices, _added, registry = _setup_water_meter_binary_sensors(
+        {"flowsmart": None}, stale_alarms=stale
+    )
+
+    assert {f"binary_sensor.flowsmart_{alarm.lower()}" for alarm in stale} <= set(
+        registry.entities
+    )
+
+
+def test_alarm_retirement_leaves_other_domains_alone() -> None:
+    """A row of another domain with a matching unique ID is not the binary sensor's to remove."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    registry = er.async_get(hass)
+    device = make_device(
+        device_id=make_device_id("flowsmart"), device_type="WaterMeterController", model="YS5018-UC"
+    )
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = coordinator._normalize_http_state(
+        capture["response"]["data"], device
+    )
+    for entity_id in ("binary_sensor.flowsmart_valve_error", "sensor.flowsmart_valve_error"):
+        registry.entities[entity_id] = SimpleNamespace(
+            entity_id=entity_id,
+            unique_id=f"{device.device_id}_alarm_valveError",
+            platform=DOMAIN,
+            config_entry_id="entry",
+        )
+
+    asyncio.run(async_setup_binary_sensor_entry(hass, entry, lambda _entities: None))
+
+    assert "binary_sensor.flowsmart_valve_error" not in registry.entities
+    assert "sensor.flowsmart_valve_error" in registry.entities
+
+
+def test_daily_usage_count_retirement_needs_an_identified_ys5018_and_the_sensor_domain() -> None:
+    """The sensor platform keeps the row for an unknown model and leaves other domains alone."""
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    registry = er.async_get(hass)
+    for label, model in (("flowsmart", "YS5018-UC"), ("unknown", None)):
+        device = make_device(
+            device_id=make_device_id(label), device_type="WaterMeterController", model=model
+        )
+        coordinator._devices[device.device_id] = device
+        for domain in ("sensor", "binary_sensor"):
+            entity_id = f"{domain}.{label}_daily_usage_count"
+            registry.entities[entity_id] = SimpleNamespace(
+                entity_id=entity_id,
+                unique_id=f"{device.device_id}_dailyUsage_times",
+                platform=DOMAIN,
+                config_entry_id="entry",
+            )
+
+    asyncio.run(async_setup_sensor_entry(hass, entry, lambda _entities: None))
+
+    assert "sensor.flowsmart_daily_usage_count" not in registry.entities
+    assert "binary_sensor.flowsmart_daily_usage_count" in registry.entities
+    assert "sensor.unknown_daily_usage_count" in registry.entities
+    assert "binary_sensor.unknown_daily_usage_count" in registry.entities
+
+
 @pytest.mark.parametrize(
     ("model", "raw", "factor", "meter_unit", "expected"),
     [

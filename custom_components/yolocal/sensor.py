@@ -208,8 +208,20 @@ async def async_setup_entry(
         async_add_entities,
         build_sensor_entities,
         refresh_needed=_sensor_discovery_needed,
-        retirable_suffixes=("_battery", "_dailyUsage_times"),
+        retirable_suffixes=_retirable_sensor_suffixes,
+        retire_domain="sensor",
     )
+
+
+def _retirable_sensor_suffixes(device) -> tuple[str, ...]:
+    """Return the sensor rows to retire for a device.
+
+    The Daily usage count row is retired only once the hub identifies the device
+    as a YS5018-UC, which sends dailyUsage as a bare count.
+    """
+    if device.device_type == "WaterMeterController" and is_steps_per_unit_model(device.model):
+        return ("_battery", "_dailyUsage_times")
+    return ("_battery",)
 
 
 class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
