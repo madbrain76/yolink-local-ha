@@ -22,6 +22,7 @@ from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.coordinator import (
     CONTACT_STORE_VERSION,
+    LIVE_READ_BACKOFF_MAX,
     device_contact_timestamp,
 )
 from custom_components.yolocal.entity import YoLocalEntity
@@ -522,6 +523,54 @@ def test_startup_read_failure_uses_durable_contact() -> None:
 
     assert refreshed.get(device.device_id, {}).get("online", True) is True
     assert YoLocalEntity(coordinator, device).available is True
+
+
+def test_live_read_backoff_past_forty_failures_keeps_other_devices_updating(monkeypatch) -> None:
+    """A device failing every read never stops the refresh for healthy devices.
+
+    The backoff used to multiply the interval by 2 ** (failures - 1) before
+    applying the cap, which overflows timedelta at the 40th failure and aborted
+    every refresh from then on.
+    """
+    coordinator = make_coordinator()
+    valve = make_device(
+        device_id=make_device_id("valve"), device_type="WaterMeterController", model="YS5009-UC"
+    )
+    outlet = make_device(device_id=make_device_id("outlet"), device_type="Outlet", model="YS6614-UC")
+    for device in (valve, outlet):
+        coordinator._devices[device.device_id] = device
+        coordinator._states[device.device_id] = {
+            "online": True,
+            "lastContactAt": datetime.now(UTC).isoformat(),
+            "state": {},
+        }
+    now = datetime.now(UTC)
+    monkeypatch.setattr("custom_components.yolocal.coordinator.dt_util.utcnow", lambda: now)
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+    outlet_reads = 0
+
+    async def get_state(device: Device) -> dict[str, object]:
+        nonlocal outlet_reads
+        if device.device_id == valve.device_id:
+            raise ApiError("000201", "Cannot connect to the device", "WaterMeterController.getState")
+        outlet_reads += 1
+        return {"state": {"state": "open", "power": outlet_reads}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    for _round in range(45):
+        refreshed = asyncio.run(coordinator._async_update_data())
+        assert refreshed[outlet.device_id]["state"]["power"] == outlet_reads
+        now += timedelta(minutes=61)
+
+    failures, until = coordinator._poll_backoff[valve.device_id]
+    assert failures == 45
+    assert until - now <= LIVE_READ_BACKOFF_MAX
+    assert outlet_reads == 45
 
 
 def test_live_read_backoff_skips_failing_device_and_resets_on_success(monkeypatch) -> None:

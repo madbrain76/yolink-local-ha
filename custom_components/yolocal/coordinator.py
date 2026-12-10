@@ -54,6 +54,9 @@ LIVE_READ_OFFLINE_GRACE: dict[str, timedelta] = {
 # After repeated failed reads, skip polling a live-read device for a while so
 # unanswerable queries do not keep the hub's radio busy for other devices.
 LIVE_READ_BACKOFF_MAX = timedelta(hours=1)
+# Doublings applied to UPDATE_INTERVAL before the cap. Capping the exponent first
+# keeps the multiplication finite: 2 ** 39 intervals overflow timedelta.
+LIVE_READ_BACKOFF_MAX_DOUBLINGS = 8
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
 DEVICE_DISCOVERY_MIN_SPACING = timedelta(seconds=10)
 HUB_HEALTH_FAILURE_THRESHOLD = 2
@@ -1408,8 +1411,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if device is None or device.device_type not in LIVE_READ_OFFLINE_GRACE:
             return
         failures = self._poll_backoff.get(device_id, (0, dt_util.utcnow()))[0] + 1
+        doublings = min(failures - 1, LIVE_READ_BACKOFF_MAX_DOUBLINGS)
         delay = (
-            min(UPDATE_INTERVAL * 2 ** (failures - 1), LIVE_READ_BACKOFF_MAX)
+            min(UPDATE_INTERVAL * 2**doublings, LIVE_READ_BACKOFF_MAX)
             if failures > 1
             else timedelta(0)
         )
