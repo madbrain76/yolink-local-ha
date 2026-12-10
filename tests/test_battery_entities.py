@@ -9,7 +9,12 @@ from types import SimpleNamespace
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import entity_registry as er
-from yolink_test_helpers import make_coordinator, make_device, make_device_id
+from yolink_test_helpers import (
+    make_coordinator,
+    make_device,
+    make_device_id,
+    refresh_states,
+)
 
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
@@ -113,7 +118,7 @@ def poll_authoritative_state(coordinator, device, payload) -> None:
         return dict(payload)
 
     coordinator._client = SimpleNamespace(get_state=_get_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
 
 def mqtt_report(coordinator, device, event, data, msgid) -> None:
@@ -229,7 +234,7 @@ def test_cached_battery_key_never_becomes_durable_capability() -> None:
         return {"online": True, "state": "open", "power": 754, "watt": 14040}
 
     coordinator._client = SimpleNamespace(get_state=get_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert device.device_id not in coordinator._battery_device_ids
     built = build_sensor_entities(coordinator, device)
@@ -247,14 +252,14 @@ def test_authoritative_read_without_battery_clears_capability() -> None:
         return {"online": True, "state": "open"}
 
     coordinator._client = SimpleNamespace(get_state=bare_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
     assert device.device_id not in coordinator._battery_device_ids
 
     async def battery_state(_device: Device) -> dict[str, object]:
         return {"online": True, "battery": 3, "state": "closed"}
 
     coordinator._client = SimpleNamespace(get_state=battery_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
     assert device.device_id in coordinator._battery_device_ids
     built = build_sensor_entities(coordinator, device)
     assert any(isinstance(entity, YoLocalBatterySensor) for entity in built)
@@ -312,7 +317,7 @@ def test_lost_battery_capability_deletes_the_restored_registry_row() -> None:
         return {"online": True, "state": "open"}
 
     coordinator._client = SimpleNamespace(get_state=bare_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert device.device_id not in coordinator._battery_device_ids
     assert registry.async_get("sensor.theater_pdu_battery") is None
@@ -475,7 +480,7 @@ def test_empty_getState_payload_does_not_strip_battery_capability() -> None:
         return {}
 
     coordinator._client = SimpleNamespace(get_state=empty_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert device.device_id in coordinator._battery_device_ids
     built = build_sensor_entities(coordinator, device)
@@ -492,7 +497,7 @@ def test_battery_entity_disappears_after_authoritative_read(monkeypatch) -> None
         return {"online": True, "battery": 3, "state": "open"}
 
     coordinator._client = SimpleNamespace(get_state=battery_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
     assert device.device_id in coordinator._battery_device_ids
 
     removed: list[str] = []
@@ -519,7 +524,7 @@ def test_battery_entity_disappears_after_authoritative_read(monkeypatch) -> None
         return {"online": True, "state": "open"}
 
     coordinator._client = SimpleNamespace(get_state=bare_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
     assert device.device_id not in coordinator._battery_device_ids
 
     listeners[0]()  # type: ignore[operator]

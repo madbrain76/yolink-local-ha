@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -68,6 +69,30 @@ def make_coordinator() -> YoLocalCoordinator:
     )
 
 
+def run_background_tasks(coordinator: YoLocalCoordinator) -> None:
+    """Start background tasks on the running loop, as Home Assistant does.
+
+    ``make_coordinator`` holds them unstarted instead; tests that need the live
+    lane to run alongside a refresh, or to be cancelled, use real tasks.
+    """
+    coordinator.hass.async_create_background_task = lambda coro, _name: (
+        asyncio.ensure_future(coro)
+    )
+
+
+async def refresh_states(coordinator: YoLocalCoordinator) -> dict[str, dict]:
+    """Run one refresh and the live reads it queued, then return the cached states.
+
+    A refresh applies cached reads before it returns, but outlets and water
+    meter controllers are read in a background lane it does not wait for.
+    """
+    await coordinator._async_update_data()
+    lane = coordinator._live_lane
+    if lane is not None:
+        await (lane if isinstance(lane, asyncio.Future) else lane.coro)
+    return coordinator._states.copy()
+
+
 def deliver_mqtt_report(
     coordinator: YoLocalCoordinator,
     device: Device,
@@ -75,6 +100,7 @@ def deliver_mqtt_report(
     online: bool | None = None,
     reported_at: datetime | None = None,
     power: int = 57,
+    outlet_state: str = "open",
 ) -> None:
     """Deliver a wire-format MQTT report through the real payload parser."""
     reported_at = reported_at or datetime.now(UTC)
@@ -82,7 +108,7 @@ def deliver_mqtt_report(
         "deviceId": device.device_id,
         "event": "report",
         "time": int(reported_at.timestamp() * 1000),
-        "data": {"state": {"power": power, "state": "open", "watt": 0}},
+        "data": {"state": {"power": power, "state": outlet_state, "watt": 0}},
     }
     if online is not None:
         raw["online"] = online
