@@ -1,0 +1,16 @@
+{
+  "mqtt_payload": {
+    "data": {
+      "command": "credentialProgressing",
+      "credentialId": 17,
+      "state": "done",
+      "step": 0
+    },
+    "deviceId": "LockV2-2",
+    "event": "LockV2.userManagementEvent",
+    "msgid": "1795962845331",
+    "time": 1795962845333
+  },
+  "received_at": 1795962845.337057,
+  "topic": "ylsubnet/REDACTED_NET_ID/LockV2-2/report"
+}

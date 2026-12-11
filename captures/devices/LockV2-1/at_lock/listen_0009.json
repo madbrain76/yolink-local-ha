@@ -1,0 +1,25 @@
+{
+  "mqtt_payload": {
+    "data": {
+      "alert": {
+        "type": "LowBattery"
+      },
+      "battery": 2,
+      "loraInfo": {
+        "devNetType": "D",
+        "gatewayId": "REDACTED",
+        "gateways": 1,
+        "signal": -43
+      },
+      "state": {
+        "lock": "unlocked"
+      }
+    },
+    "deviceId": "LockV2-1",
+    "event": "LockV2.Alert",
+    "msgid": "1796991199130",
+    "time": 1796991199133
+  },
+  "received_at": 1796991199.137783,
+  "topic": "ylsubnet/REDACTED_NET_ID/LockV2-1/report"
+}
