@@ -21,10 +21,12 @@ the capture script made right after it.
 | 7 | `mqtt_0071` | `Alert` Lock, source Manual |
 | 8 | `mqtt_0075` | `Alert` Unlock, source LocalPassword (keypad); reports `lock` only, no `door` |
 
-Write exchanges captured separately on this lock, each with its own README:
+Exchanges captured separately on this lock, each with its own README:
 
 - `temporary_code/`: add and delete of a time-range temporary code (2026-11-29)
 - `user_pin/`: add and delete of a second PIN on an existing user (2026-11-29)
 - `set_attributes/`: a settings write, its confirming readback, and the restore (2026-11-30)
+- `at_lock/`: operation by hand (2026-12-11); this model has no doorbell button
 
-This set does not include a sanitized device-list entry or a Doorbell report.
+`device_list.json` is this lock's `Home.getDeviceList` entry (2026-12-11), with
+the token and `appEui` redacted. The entry has no model field.

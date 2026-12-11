@@ -1,0 +1,28 @@
+{
+  "mqtt_payload": {
+    "data": {
+      "alert": {
+        "credentialId": 0,
+        "source": "Mechanism",
+        "type": "Unlock",
+        "userId": 0
+      },
+      "battery": 2,
+      "loraInfo": {
+        "devNetType": "D",
+        "gatewayId": "REDACTED",
+        "gateways": 1,
+        "signal": -78
+      },
+      "state": {
+        "lock": "unlocked"
+      }
+    },
+    "deviceId": "LockV2-2",
+    "event": "LockV2.Alert",
+    "msgid": "1796991108493",
+    "time": 1796991108495
+  },
+  "received_at": 1796991108.4984808,
+  "topic": "ylsubnet/REDACTED_NET_ID/LockV2-2/report"
+}
