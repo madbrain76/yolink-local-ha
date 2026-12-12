@@ -26,9 +26,9 @@ the capture script made right after it.
 `getState` replies over MQTT carry no `reportAt`; the hub's envelope `time`
 is the only ordering signal.
 
-`device_list.json` is this lock's `Home.getDeviceList` entry (2026-12-11), with
+`device_list.json` is this lock's `Home.getDeviceList` entry, with
 the token and `appEui` redacted. The entry has no model field.
 
 Captured separately on this lock:
 
-- `at_lock/`: operation by hand and a Doorbell press (2026-12-11)
+- `at_lock/`: operation by hand and a Doorbell press

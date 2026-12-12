@@ -28,11 +28,39 @@ from custom_components.yolocal.entity import (
     refresh_when_missing,
 )
 from custom_components.yolocal.event import (
+    YoLocalLockDoorbellEvent,
+    build_event_entities,
     event_changed_by,
     initial_changed_by,
     parse_lock_event,
 )
 from custom_components.yolocal.lock import YoLocalLock
+
+
+def test_lock_v2_doorbell_replays_capture_only_on_supported_model(monkeypatch) -> None:
+    coordinator = make_coordinator()
+    payload = lock_v2_capture("LockV2-1", "at_lock/listen_0008.json")
+    now = datetime.fromtimestamp(payload["time"] / 1000, UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    device = make_device(device_id=payload["deviceId"], device_type="LockV2", model="YS7616-UC")
+    coordinator._devices[device.device_id] = device
+    doorbell = next(
+        entity for entity in build_event_entities(coordinator, device)
+        if isinstance(entity, YoLocalLockDoorbellEvent)
+    )
+    rings: list[tuple[str, dict | None]] = []
+    doorbell._trigger_event = lambda event_type, attrs: rings.append((event_type, attrs))
+    doorbell.async_write_ha_state = lambda: None
+    coordinator.register_device_event_listener(device.device_id, doorbell._handle_device_event)
+
+    event = DeviceEvent.from_payload(payload)
+    coordinator._on_device_event(event)
+    coordinator._on_device_event(event)
+    assert rings == [("ring", None)]
+
+    other_model_entities = build_event_entities(coordinator, make_lock_v2())
+    assert len(other_model_entities) == 1
+    assert not isinstance(other_model_entities[0], YoLocalLockDoorbellEvent)
 
 
 def test_lock_v2_get_state_keeps_nested_lock_and_attributes() -> None:

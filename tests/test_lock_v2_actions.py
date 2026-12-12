@@ -726,11 +726,32 @@ def test_unconfirmed_add_is_reported_when_the_code_is_missing(no_wait) -> None:
     assert "482913" not in str(err.value)
 
 
-def test_unconfirmed_add_without_a_prior_list_is_reported(no_wait) -> None:
+def test_unconfirmed_add_without_a_prior_list_is_reported(no_wait, caplog) -> None:
     """No list before the add means a new credential can't be told apart."""
+    caplog.set_level("DEBUG", logger="custom_components.yolocal.lock_users")
     lock = ScriptedLockUsers("000201", ["000201", "000201", "000201"])
     with pytest.raises(HomeAssistantError, match="could not be confirmed"):
         asyncio.run(add_range(lock))
+    assert commands(lock).count("addTemporaryCredential") == 1
+    assert "pre-add getTemporaryCredentials" in caplog.text
+    assert "no pre-add list" in caplog.text
+
+
+def test_unconfirmed_add_logs_readback_outcomes_without_secrets(no_wait, caplog) -> None:
+    caplog.set_level("DEBUG", logger="custom_components.yolocal.lock_users")
+    code = "482913"
+    different_window = stored_code(65, code, end=END + timedelta(minutes=1))
+    lock = ScriptedLockUsers("000201", [codes(), "020104"] + [codes(different_window)] * 3)
+
+    with pytest.raises(HomeAssistantError, match="could not be confirmed"):
+        asyncio.run(add_range(lock, code))
+
+    assert "pre-add getTemporaryCredentials" in caplog.text
+    assert "post-timeout getTemporaryCredentials" in caplog.text
+    assert "020104" in caplog.text
+    assert "no new matching credential" in caplog.text
+    assert code not in caplog.text
+    assert secret(code) not in caplog.text
     assert commands(lock).count("addTemporaryCredential") == 1
 
 
@@ -826,6 +847,21 @@ def test_credential_delete_requires_the_requested_acknowledgment(method, kwargs,
     lock.reply = {"command": command}
     asyncio.run(delete(**kwargs))
     assert [params["command"] for params in lock.sent] == [command] * 3
+
+
+def test_temporary_code_delete_timeout_is_unconfirmed_and_not_retried() -> None:
+    lock = RecordingLockUsers()
+    calls = []
+
+    async def user_management(_device_id, params):
+        calls.append(params["command"])
+        raise ApiError("000201", "Cannot connect to the device", "LockV2.userManagement")
+
+    lock.coordinator.async_user_management = user_management
+    with pytest.raises(HomeAssistantError, match=r"did not confirm delTemporaryCredential \(000201\)"):
+        asyncio.run(lock.async_delete_temporary_code(0))
+
+    assert calls == ["delTemporaryCredential"]
 
 
 def test_delete_pin_accepts_captured_acknowledgment() -> None:

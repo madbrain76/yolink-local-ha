@@ -1,9 +1,11 @@
-# LockV2 at the lock (2026-12-11)
+# LockV2 at the lock
 
 Model: YS7618-UC (LockV2-2). MQTT reports recorded while the lock was
 operated by hand. Nothing was sent to the lock during the recording. Files
 are numbered in the order they were received. Device IDs, the net ID and the
-gateway ID are redacted.
+gateway ID are redacted. User, credential, and message IDs are synthetic
+within this session. The hub and receipt timestamps are shifted together to
+preserve order and intervals.
 
 | File | What happened |
 |---|---|

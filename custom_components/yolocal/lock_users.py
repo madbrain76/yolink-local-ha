@@ -34,8 +34,8 @@ REPEAT_TYPES = {"weekly", "monthly"}
 # 000201 (cannot connect to the device) even though the lock stored the
 # credential. After that reply the list is read back, a few times, to see
 # whether it arrived.
-UNCONFIRMED_ADD = "000201"
-RETRYABLE_READ = {"000201", "020104"}
+DEVICE_UNREACHABLE = "000201"
+RETRYABLE_READ = {DEVICE_UNREACHABLE, "020104"}
 ADD_CHECK_ATTEMPTS = 3
 ADD_CHECK_DELAY = 2.0
 
@@ -245,6 +245,11 @@ class LockUserManagementMixin:
                 self._device.device_id, params
             )
         except ApiError as err:
+            if err.code == DEVICE_UNREACHABLE:
+                raise HomeAssistantError(
+                    f"{self._device.name} did not confirm {params['command']} "
+                    f"({DEVICE_UNREACHABLE}). Check the lock before trying again."
+                ) from err
             # err never includes the request params, so no secret leaks here.
             raise HomeAssistantError(
                 f"{self._device.name} rejected {params.get('command')}: {err.code} {err.desc}"
@@ -443,7 +448,7 @@ class LockUserManagementMixin:
         )
 
     async def _read_credentials(
-        self, read: dict[str, Any], attempts: int = ADD_CHECK_ATTEMPTS
+        self, read: dict[str, Any], *, phase: str, attempts: int = ADD_CHECK_ATTEMPTS
     ) -> list[dict[str, Any]] | None:
         """Read a credential list, retrying busy replies; None if it can't be read."""
         for attempt in range(attempts):
@@ -452,18 +457,35 @@ class LockUserManagementMixin:
                     self._device.device_id, read
                 )
             except ApiError as err:
+                _LOGGER.debug(
+                    "%s: %s %s attempt %d failed (%s)",
+                    self._device.name, phase, read["command"], attempt + 1,
+                    err.code if err.code in RETRYABLE_READ else "other API error",
+                )
                 if err.code in RETRYABLE_READ and attempt + 1 < attempts:
                     await asyncio.sleep(ADD_CHECK_DELAY)
                     continue
                 return None
             if not isinstance(result, dict) or result.get("command") != read["command"]:
+                _LOGGER.debug(
+                    "%s: %s %s returned no matching command acknowledgment",
+                    self._device.name, phase, read["command"],
+                )
                 return None
             credentials = result.get("credentials")
             if not isinstance(credentials, list) or any(
                 not isinstance(c, dict) or type(c.get("id")) is not int or c["id"] < 0
                 for c in credentials
             ):
+                _LOGGER.debug(
+                    "%s: %s %s returned an invalid credential list",
+                    self._device.name, phase, read["command"],
+                )
                 return None
+            _LOGGER.debug(
+                "%s: %s %s read succeeded on attempt %d",
+                self._device.name, phase, read["command"], attempt + 1,
+            )
             return credentials
         return None
 
@@ -486,19 +508,21 @@ class LockUserManagementMixin:
         unconfirmed. Returns the add reply, or the confirming read.
         """
         # One attempt: an unreachable lock shouldn't delay the add itself.
-        before = await self._read_credentials(read, attempts=1)
+        before = await self._read_credentials(read, phase="pre-add", attempts=1)
         try:
             return await self._user_management(params)
         except HomeAssistantError as err:
             cause = err.__cause__
-            if not (isinstance(cause, ApiError) and cause.code == UNCONFIRMED_ADD):
+            if not (isinstance(cause, ApiError) and cause.code == DEVICE_UNREACHABLE):
                 raise
             if before is not None:
                 known = {c["id"] for c in before}
                 for _attempt in range(ADD_CHECK_ATTEMPTS):
                     await asyncio.sleep(ADD_CHECK_DELAY)
-                    after = await self._read_credentials(read)
-                    if after is not None and any(
+                    after = await self._read_credentials(read, phase="post-timeout")
+                    if after is None:
+                        continue
+                    if any(
                         c["id"] not in known and _matches_request(c, params)
                         for c in after
                     ):
@@ -506,12 +530,21 @@ class LockUserManagementMixin:
                             "%s answered %s with %s, but the lock stored the credential",
                             self._device.name,
                             params["command"],
-                            UNCONFIRMED_ADD,
+                            DEVICE_UNREACHABLE,
                         )
                         return {"credentials": after}
+                    _LOGGER.debug(
+                        "%s: %s post-timeout read found no new matching credential",
+                        self._device.name, params["command"],
+                    )
+            else:
+                _LOGGER.debug(
+                    "%s: skipped %s post-timeout confirmation; no pre-add list",
+                    self._device.name, params["command"],
+                )
             raise HomeAssistantError(
                 f"{self._device.name} did not confirm {params['command']} "
-                f"({UNCONFIRMED_ADD}) and the credential could not be confirmed on the "
+                f"({DEVICE_UNREACHABLE}) and the credential could not be confirmed on the "
                 "lock. It may still be applied: check the lock before trying again."
             ) from err
 

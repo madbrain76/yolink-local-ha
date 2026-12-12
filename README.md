@@ -39,7 +39,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | DoorSensor | Binary Sensor | Open/closed state, battery | YS7704-UC
 | GarageDoor | Button | Toggle (pulses the opener relay; no door position) | YS4906-UC
 | LeakSensor | Binary Sensor | Leak detected, battery | YS7903-UC
-| LockV2 | Lock, Event, Binary Sensor, Number, Select, Switch, Sensor | Lock/unlock with who operated it, doorbell and activity events, built-in door sensor (YS7618-UC only), lock settings, user and PIN management actions, battery | YS7618-UC, YS7616-UC
+| LockV2 | Lock, Event, Binary Sensor, Number, Select, Switch, Sensor | Lock/unlock with who operated it, activity events, doorbell (YS7616-UC only), built-in door sensor (YS7618-UC only), lock settings, user and PIN management actions, battery | YS7618-UC, YS7616-UC |
 | Manipulator | Valve, Sensor | Open/closed control, battery | YS4909-UC
 | MotionSensor | Binary Sensor | Motion detected, battery | YS7804-UC
 | Outlet | Switch, Sensor | On/off state, power | YS6614-UC
@@ -91,6 +91,8 @@ PINs and codes must be 4-8 ASCII digits. PINs work all day unless you set both `
 For LockV2, a direct HTTP `getState` that returns a valid lock state also proves device contact. MQTT copies of that reply can update the displayed state but do not count as fresh contact. A polling reachability error does not mark the lock unavailable when it was heard from in the past 30 minutes. Other devices keep their existing availability rules.
 
 If a credential write is reported as unconfirmed, check the lock before retrying. In particular, a hub timeout does not mean that a PIN or temporary code was never added.
+
+On the tested YS7618-UC, the hub sometimes returned `000201` after storing a time-range temporary code. Deletion also returned `000201` and left the codes on the lock, so time-range code deletion is not verified on that model. Verify the result by listing temporary codes with their values masked. The integration does not resend an unconfirmed credential write. To troubleshoot an unconfirmed add, temporarily enable debug logging for `custom_components.yolocal.lock_users`: it reports the pre-add and post-timeout credential read outcomes without including credential values or schedules. Review logs for secrets before sharing them.
 
 WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes.
 

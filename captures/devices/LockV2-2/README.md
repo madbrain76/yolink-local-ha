@@ -26,7 +26,7 @@ Exchanges captured separately on this lock, each with its own README:
 - `temporary_code/`: add and delete of a time-range temporary code (2026-11-29)
 - `user_pin/`: add and delete of a second PIN on an existing user (2026-11-29)
 - `set_attributes/`: a settings write, its confirming readback, and the restore (2026-11-30)
-- `at_lock/`: operation by hand (2026-12-11); this model has no doorbell button
+- `at_lock/`: operation by hand; this model has no doorbell button
 
-`device_list.json` is this lock's `Home.getDeviceList` entry (2026-12-11), with
+`device_list.json` is this lock's `Home.getDeviceList` entry, with
 the token and `appEui` redacted. The entry has no model field.

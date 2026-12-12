@@ -14,6 +14,7 @@ from .coordinator import YoLocalCoordinator
 from .entity import YoLocalEntity, async_setup_device_entities
 
 LOCK_EVENT_DEVICE_TYPES = frozenset({LOCK_V2_DEVICE_TYPE})
+LOCKS_WITHOUT_DOORBELL = frozenset({"YS7618-UC"})
 DOORBELL_ALERTS = frozenset({"bell", "doorbell"})
 ALERT_TO_ACTIVITY = {
     "lock": "locked",
@@ -43,10 +44,11 @@ def build_event_entities(
     """Build doorbell and activity events for locks."""
     if device.device_type not in LOCK_EVENT_DEVICE_TYPES:
         return []
-    return [
-        YoLocalLockDoorbellEvent(coordinator, device),
-        YoLocalLockActivityEvent(coordinator, device),
-    ]
+    entities: list[EventEntity] = []
+    if device.model not in LOCKS_WITHOUT_DOORBELL:
+        entities.append(YoLocalLockDoorbellEvent(coordinator, device))
+    entities.append(YoLocalLockActivityEvent(coordinator, device))
+    return entities
 
 
 def parse_lock_event(

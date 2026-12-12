@@ -1,9 +1,11 @@
-# LockV2 at the lock, with a Doorbell press (2026-12-11)
+# LockV2 at the lock, with a Doorbell press
 
 Model: YS7616-UC (LockV2-1). MQTT reports recorded while the lock was
 operated by hand and the keypad's doorbell button was pressed once. Nothing
 was sent to the lock during the recording. Files are numbered in the order
 they were received. Device IDs, the net ID and the gateway ID are redacted.
+User, credential, and message IDs are synthetic within this session. The hub
+and receipt timestamps are shifted together to preserve order and intervals.
 
 | File | What happened |
 |---|---|
