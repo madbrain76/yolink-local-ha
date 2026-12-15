@@ -15,6 +15,7 @@ from typing import Any
 
 import aiohttp
 import paho.mqtt.client as mqtt
+from sanitize_yolink_captures import sanitize_value
 from yolink_tooling_common import (
     HUB_HTTP_PORT,
     HUB_MQTT_PORT,
@@ -23,15 +24,6 @@ from yolink_tooling_common import (
 )
 
 SERIAL_SUFFIX = "_SERIAL"
-REDACTED = "REDACTED"
-SENSITIVE_KEYS = {
-    "accesstoken",
-    "authorization",
-    "clientsecret",
-    "refreshtoken",
-    "token",
-    "secret",
-}
 
 
 @dataclass(slots=True)
@@ -79,53 +71,6 @@ def alias_for_device(display_type: str, index: int) -> str:
     """Return a stable, non-secret alias for captured device artifacts."""
     safe_type = "".join(char for char in display_type if char.isalnum()) or "Device"
     return f"{safe_type}-{index}"
-
-
-def sanitize_value(
-    value: Any,
-    *,
-    device_aliases: dict[str, str],
-    host: str,
-    net_id: str,
-) -> Any:
-    """Remove credentials and local identifiers from capture output."""
-    if isinstance(value, dict):
-        sanitized: dict[str, Any] = {}
-        for key, item in value.items():
-            normalized_key = key.replace("_", "").replace("-", "").lower()
-            if normalized_key in SENSITIVE_KEYS:
-                sanitized[key] = REDACTED
-            elif key in {"host", "hub", "hub_host"}:
-                sanitized[key] = "REDACTED_HOST"
-            elif key in {"net_id", "netId", "net"}:
-                sanitized[key] = "REDACTED_NET_ID"
-            elif (key in {"deviceId", "targetDevice", "device_id"} and isinstance(item, str)) or (key in {"name", "device_name"} and isinstance(item, str)):
-                sanitized[key] = device_aliases.get(item, REDACTED)
-            elif key in {"appEui"}:
-                sanitized[key] = REDACTED
-            else:
-                sanitized[key] = sanitize_value(
-                    item,
-                    device_aliases=device_aliases,
-                    host=host,
-                    net_id=net_id,
-                )
-        return sanitized
-    if isinstance(value, list):
-        return [
-            sanitize_value(item, device_aliases=device_aliases, host=host, net_id=net_id)
-            for item in value
-        ]
-    if isinstance(value, str):
-        sanitized = value
-        for raw_value, alias in device_aliases.items():
-            sanitized = sanitized.replace(raw_value, alias)
-        if host:
-            sanitized = sanitized.replace(host, "REDACTED_HOST")
-        if net_id:
-            sanitized = sanitized.replace(net_id, "REDACTED_NET_ID")
-        return sanitized
-    return value
 
 
 def configured_serials() -> dict[str, str]:

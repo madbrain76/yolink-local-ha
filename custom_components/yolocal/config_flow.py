@@ -17,6 +17,7 @@ from .const import (
     CONF_SECONDARY_HUB_IP,
     DOMAIN,
 )
+from .hub_config import configured_hosts, hub_entry_title
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,23 +46,9 @@ def _clean_config_data(data: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def _configured_hosts(data: dict[str, Any]) -> list[str]:
-    """Return configured hub hosts, excluding empty optional values."""
-    hosts = [data[CONF_HUB_IP]]
-    secondary_host = data.get(CONF_SECONDARY_HUB_IP)
-    if secondary_host:
-        hosts.append(secondary_host)
-    return hosts
-
-
-def _entry_title(data: dict[str, Any]) -> str:
-    """Return a config entry title showing configured hub hosts."""
-    return f"YoLink Hub ({', '.join(_configured_hosts(data))})"
-
-
 async def _validate_config_hosts(config_data: dict[str, Any]) -> None:
     """Validate credentials against each configured hub host."""
-    for host in _configured_hosts(config_data):
+    for host in configured_hosts(config_data):
         _client, _token_manager, session = await create_client(
             host=host,
             client_id=config_data[CONF_CLIENT_ID],
@@ -102,7 +89,7 @@ class YoLocalConfigFlow(ConfigFlow, domain=DOMAIN):
                     host=config_data[CONF_HUB_IP],
                     client_id=config_data[CONF_CLIENT_ID],
                     client_secret=config_data[CONF_CLIENT_SECRET],
-                    hosts=_configured_hosts(config_data),
+                    hosts=configured_hosts(config_data),
                 )
                 await session.close()
             except AuthenticationError:
@@ -112,7 +99,7 @@ class YoLocalConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             else:
                 return self.async_create_entry(
-                    title=_entry_title(config_data),
+                    title=hub_entry_title(config_data),
                     data=config_data,
                 )
 
@@ -144,7 +131,7 @@ class YoLocalConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 return self.async_update_reload_and_abort(
                     entry,
-                    title=_entry_title(new_data),
+                    title=hub_entry_title(new_data),
                     data=new_data,
                     options={},
                 )

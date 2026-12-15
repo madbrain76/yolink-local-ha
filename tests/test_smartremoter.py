@@ -361,7 +361,7 @@ def test_fired_types_are_offered_triggers_with_labels(monkeypatch) -> None:
 
 
 def button_entities(coordinator, device: Device = DEVICE) -> list:
-    entities = event_platform.build_entities(coordinator, device)
+    entities = event_platform.build_event_entities(coordinator, device)
     for entity in entities:
         entity.async_write_ha_state = Mock()
     return entities
@@ -391,8 +391,8 @@ def test_event_entities_follow_model_and_type() -> None:
     unknown = Device(DEVICE.device_id, "Fob", "token", "SmartRemoter", "SmartRemoter", None)
     sensor = Device("Leak-1", "Leak", "token", "LeakSensor", "LeakSensor", "YS7903-UC")
 
-    assert len(event_platform.build_entities(coordinator, unknown)) == 4
-    assert event_platform.build_entities(coordinator, sensor) == []
+    assert len(event_platform.build_event_entities(coordinator, unknown)) == 4
+    assert event_platform.build_event_entities(coordinator, sensor) == []
 
 
 def test_captured_presses_reach_the_matching_button_entity(monkeypatch) -> None:

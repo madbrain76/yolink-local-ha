@@ -1,0 +1,14 @@
+{
+  "code": "000000",
+  "devices": [
+    {
+      "appEui": "REDACTED",
+      "deviceId": "LockV2-2",
+      "name": "LockV2-2",
+      "token": "REDACTED",
+      "type": "LockV2"
+    }
+  ],
+  "method": "Home.getDeviceList",
+  "note": "Home.getDeviceList reply, reduced to the YS7618-UC entry (the reply carries no model field; matched by the lock's name in the YoLink app); token and appEui redacted"
+}

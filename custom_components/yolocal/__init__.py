@@ -8,6 +8,8 @@ import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.typing import ConfigType
 
 from .api import AuthenticationError
 from .const import (
@@ -15,36 +17,32 @@ from .const import (
     CONF_CLIENT_SECRET,
     CONF_HUB_IP,
     CONF_NET_ID,
-    CONF_SECONDARY_HUB_IP,
     DEFAULT_HTTP_PORT,
     DEFAULT_MQTT_PORT,
     DOMAIN,
     PLATFORMS,
 )
 from .coordinator import YoLocalCoordinator, create_coordinator
+from .hub_config import configured_hosts, hub_entry_title
+from .lock_services import async_register_lock_services
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def _configured_hosts(entry: ConfigEntry) -> list[str]:
-    """Return configured primary and optional secondary hosts."""
-    hosts = [entry.data[CONF_HUB_IP]]
-    secondary_host = entry.data.get(CONF_SECONDARY_HUB_IP)
-    if secondary_host:
-        hosts.append(secondary_host)
-    return hosts
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
-def _entry_title(entry: ConfigEntry) -> str:
-    """Return a config entry title showing configured hub hosts."""
-    return f"YoLink Hub ({', '.join(_configured_hosts(entry))})"
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the integration's actions once, independent of config entries."""
+    async_register_lock_services(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up YoLink Local from a config entry."""
     hass.data.setdefault(DOMAIN, {})
     host = entry.data[CONF_HUB_IP]
-    hosts = _configured_hosts(entry)
+    hosts = configured_hosts(entry.data)
     coordinator: YoLocalCoordinator | None = None
 
     try:
@@ -80,7 +78,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
-    expected_title = _entry_title(entry)
+    expected_title = hub_entry_title(entry.data)
     update_kwargs = {}
     if getattr(entry, "title", None) != expected_title:
         update_kwargs["title"] = expected_title

@@ -1,0 +1,313 @@
+"""Water meter controller entities, commands, and availability."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+from yolink_test_helpers import make_coordinator, make_device, make_device_id
+
+from custom_components.yolocal.api.client import ApiError
+from custom_components.yolocal.api.device import Device
+from custom_components.yolocal.api.mqtt import DeviceEvent
+from custom_components.yolocal.binary_sensor import (
+    YoLocalWaterFlowSensor,
+    YoLocalWaterMeterAlarmSensor,
+)
+from custom_components.yolocal.sensor import (
+    YoLocalBatterySensor,
+    YoLocalWaterMeterReadingSensor,
+    build_sensor_entities,
+)
+from custom_components.yolocal.valve import build_valve_entities
+
+
+def test_water_meter_controller_capture_updates_entities() -> None:
+    """Full report followed by partial status changes preserves meter and flow."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = coordinator._normalize_http_state(
+        {
+            "state": {"meter": 2886895, "valve": "open", "waterFlowing": True},
+            "dailyUsage": {"amount": 2088, "times": 2},
+            "recentUsage": {"amount": 1046, "duration": 1},
+            "attributes": {"meterStepFactor": 1117, "meterUnit": 3, "screenMeterUnit": 0},
+            "alarm": {"leak": False, "valveError": False},
+            "battery": 4,
+        },
+        device,
+    )
+    coordinator._battery_device_ids.add(device.device_id)
+
+    valve = build_valve_entities(coordinator, device)[0]
+    flow = YoLocalWaterFlowSensor(coordinator, device)
+    alarm = YoLocalWaterMeterAlarmSensor(coordinator, device, "leak", "Leak alarm")
+    readings = {
+        entity._attr_unique_id: entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterMeterReadingSensor)
+    }
+
+    assert valve.is_closed is False
+    assert flow.is_on is True
+    assert alarm.is_on is False
+    assert round(readings[f"{device.device_id}_meter"].native_value, 2) == 32246.62
+    assert round(readings[f"{device.device_id}_dailyUsage_amount"].native_value, 2) == 23.32
+    assert readings[f"{device.device_id}_recentUsage_duration"].native_value == 1
+    assert any(isinstance(e, YoLocalBatterySensor) for e in build_sensor_entities(coordinator, device))
+
+    status = coordinator._normalize_mqtt_event(
+        device, {"state": {"valve": "close"}, "battery": 4}
+    )
+    coordinator._states[device.device_id] = coordinator._merge_state_payload(
+        coordinator.get_state(device.device_id), status
+    )
+    assert valve.is_closed is True
+    assert flow.is_on is True
+    assert round(readings[f"{device.device_id}_meter"].native_value, 2) == 32246.62
+    assert coordinator._state_matches_command(coordinator.get_state(device.device_id), {"valve": "close"})
+
+    report = coordinator._normalize_mqtt_event(
+        device,
+        {
+            "state": {"waterFlowing": False},
+            "recentUsage": {"amount": 1042, "duration": 1},
+            "alarm": {"valveError": True},
+        },
+    )
+    coordinator._states[device.device_id] = coordinator._merge_state_payload(
+        coordinator.get_state(device.device_id), report
+    )
+    assert flow.is_on is False
+    assert round(readings[f"{device.device_id}_recentUsage_amount"].native_value, 2) == 11.64
+    assert YoLocalWaterMeterAlarmSensor(
+        coordinator, device, "valveError", "Valve error"
+    ).is_on is True
+
+    refreshed = coordinator._normalize_http_state(
+        {
+            "state": {"meter": 2886900, "valve": "close", "waterFlowing": False},
+            "dailyUsage": {"amount": 2093, "times": 3},
+            "alarm": {"leak": True, "valveError": False},
+        },
+        device,
+    )
+    coordinator._states[device.device_id] = coordinator._merge_state_payload(
+        coordinator.get_state(device.device_id), refreshed
+    )
+    assert alarm.is_on is True
+    assert round(readings[f"{device.device_id}_meter"].native_value, 2) == 32246.67
+    assert round(readings[f"{device.device_id}_dailyUsage_amount"].native_value, 2) == 23.38
+
+
+def test_water_meter_controller_valve_uses_valve_parameter() -> None:
+    """WaterMeterController commands use params.valve and read back valve state."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {"state": {"valve": "close"}}
+    entity = build_valve_entities(coordinator, device)[0]
+    calls = []
+
+    async def set_state(_device, params):
+        calls.append(params)
+        return {}
+
+    async def get_state(_device):
+        return {"state": {"valve": calls[-1]["valve"]}}
+
+    coordinator._client = SimpleNamespace(set_state=set_state, get_state=get_state)
+    asyncio.run(entity.async_open_valve())
+    assert calls == [{"valve": "open"}]
+    assert entity.is_closed is False
+    asyncio.run(entity.async_close_valve())
+    assert calls == [{"valve": "open"}, {"valve": "close"}]
+    assert entity.is_closed is True
+
+
+def test_water_meter_controller_entities_survive_initial_read_failure() -> None:
+    """A known battery entity survives an initial getState failure."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._states[device.device_id] = {"online": False}
+    # Durable payload evidence, not a registry row, is what keeps this entity.
+    coordinator._battery_device_ids.add(device.device_id)
+
+    entities = build_sensor_entities(coordinator, device)
+
+    assert any(isinstance(entity, YoLocalBatterySensor) for entity in entities)
+    assert len([entity for entity in entities if isinstance(entity, YoLocalWaterMeterReadingSensor)]) == 5
+    assert next(
+        entity for entity in entities
+        if isinstance(entity, YoLocalWaterMeterReadingSensor) and entity._key == "meter"
+    ).native_value is None
+
+
+def test_water_meter_controller_without_battery_evidence_has_no_battery_entity() -> None:
+    """Battery discovery does not treat the controller type as battery evidence."""
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id=make_device_id("water-without-battery"),
+        device_type="WaterMeterController",
+        model="YS5009-UC",
+    )
+    coordinator._states[device.device_id] = {"online": False}
+
+    entities = build_sensor_entities(coordinator, device)
+
+    assert not any(isinstance(entity, YoLocalBatterySensor) for entity in entities)
+
+
+def test_water_meter_controller_000201_forces_offline_until_new_report() -> None:
+    """A controller handles an explicit 000201 like other battery devices."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = coordinator._normalize_http_state(
+        {
+            "state": {"meter": 2886895, "valve": "open", "waterFlowing": False},
+            "attributes": {"meterStepFactor": 1117},
+            "battery": 4,
+        },
+        device,
+    )
+    assert "lastContactAt" not in coordinator.get_state(device.device_id)
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        raise ApiError(
+            "000201", "Cannot connect to the device", "WaterMeterController.getState"
+        )
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    meter = next(
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterMeterReadingSensor) and entity._key == "meter"
+    )
+    battery = YoLocalBatterySensor(coordinator, device)
+    refreshed = asyncio.run(coordinator._async_update_data())
+    assert refreshed[device.device_id]["online"] is False
+    assert meter.available is False
+    assert round(meter.native_value, 2) == 32246.62
+    assert battery.available is True
+    assert battery.native_value == 0
+
+    coordinator._on_device_event(
+        DeviceEvent.from_payload(
+            {
+                "deviceId": device.device_id,
+                "event": "WaterMeterController.StatusChange",
+                "msgid": "fresh-controller-event",
+                "time": int(datetime.now(UTC).timestamp() * 1000),
+                "data": {"state": {"valve": "open"}, "battery": 4},
+            }
+        )
+    )
+    assert meter.available is True
+    assert battery.available is True
+
+
+def test_water_meter_http_snapshot_does_not_extend_inferred_contact() -> None:
+    """A cached WaterMeterController getState reply cannot hide an outage."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    old_contact = (datetime.now(UTC) - timedelta(hours=13)).isoformat()
+    coordinator._contacts[device.device_id] = {
+        "at": old_contact,
+        "source": "mqtt_event",
+    }
+    coordinator._states[device.device_id] = coordinator._apply_contact_record(
+        device.device_id,
+        {
+            "online": True,
+            "state": {"battery": 4, "meter": 2886895},
+        },
+    )
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        return {
+            "online": True,
+            "battery": 4,
+            "state": {"meter": 2886895},
+        }
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    asyncio.run(coordinator._async_update_data())
+
+    state = coordinator.get_state(device.device_id)
+    assert state["lastContactAt"] == old_contact
+    assert state["online"] is False
+    assert YoLocalBatterySensor(coordinator, device).native_value == 0
+
+
+def test_water_meter_command_refresh_does_not_revive_stale_contact() -> None:
+    """A post-command cached getState response cannot reverse inferred offline."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._contacts[device.device_id] = {
+        "at": (datetime.now(UTC) - timedelta(hours=13)).isoformat(),
+        "source": "mqtt_event",
+    }
+    coordinator._states[device.device_id] = coordinator._apply_contact_record(
+        device.device_id,
+        {"online": False, "state": {"battery": 4, "valve": "close"}},
+    )
+    coordinator._battery_device_ids.add(device.device_id)
+
+    async def set_state(_device: Device, _params: dict[str, object]) -> dict[str, object]:
+        return {}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        return {"online": True, "battery": 4, "state": {"valve": "open"}}
+
+    coordinator._client = SimpleNamespace(set_state=set_state, get_state=get_state)
+
+    asyncio.run(coordinator.async_send_command(device.device_id, {"valve": "open"}))
+
+    assert coordinator.get_state(device.device_id)["online"] is False
+    assert YoLocalBatterySensor(coordinator, device).native_value == 0
+
+
+def test_water_meter_new_mqtt_event_recovers_inferred_contact() -> None:
+    """A new WaterMeterController event recovers an inferred offline state."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._contacts[device.device_id] = {
+        "at": (datetime.now(UTC) - timedelta(hours=13)).isoformat(),
+        "source": "mqtt_event",
+    }
+    coordinator._states[device.device_id] = coordinator._apply_contact_record(
+        device.device_id,
+        {"online": False, "state": {"battery": 4, "valve": "close"}},
+    )
+
+    coordinator._on_device_event(
+        DeviceEvent.from_payload(
+            {
+                "deviceId": device.device_id,
+                "event": "WaterMeterController.StatusChange",
+                "msgid": "new-water-meter-event",
+                "time": int(datetime.now(UTC).timestamp() * 1000),
+                "data": {"state": {"valve": "open"}, "battery": 4},
+            }
+        )
+    )
+
+    state = coordinator.get_state(device.device_id)
+    assert state["online"] is True
+    assert state["lastContactSource"] == "mqtt_event"
+    assert _parse_timestamp_for_test(state["lastContactAt"]) > datetime.now(UTC) - timedelta(
+        minutes=1
+    )
+    assert YoLocalBatterySensor(coordinator, device).native_value == 100
+
+
+def _parse_timestamp_for_test(value: str) -> datetime:
+    """Parse the coordinator's serialized UTC timestamp in test assertions."""
+    return datetime.fromisoformat(value)
