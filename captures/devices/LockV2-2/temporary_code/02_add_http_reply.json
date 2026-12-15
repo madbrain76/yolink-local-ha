@@ -1,0 +1,28 @@
+{
+  "request": {
+    "method": "LockV2.userManagement",
+    "params": {
+      "cipher": {
+        "secret": "REDACTED",
+        "type": "Password"
+      },
+      "command": "addTemporaryCredential",
+      "effectivePeriod": {
+        "type": "disable"
+      },
+      "endAt": 1795947001940,
+      "startAt": 1795946101940,
+      "type": "RangeTime"
+    },
+    "targetDevice": "LockV2-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000201",
+    "data": {},
+    "desc": "Cannot connect to the device",
+    "method": "LockV2.userManagement",
+    "msgid": 1795946111951,
+    "time": 1795946111951
+  }
+}

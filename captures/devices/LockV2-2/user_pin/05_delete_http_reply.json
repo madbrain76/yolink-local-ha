@@ -1,0 +1,23 @@
+{
+  "request": {
+    "method": "LockV2.userManagement",
+    "params": {
+      "cipherType": "Code",
+      "command": "delUserCredential",
+      "credentialId": 17,
+      "userId": 3
+    },
+    "targetDevice": "LockV2-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "command": "delUserCredential"
+    },
+    "desc": "Success",
+    "method": "LockV2.userManagement",
+    "msgid": 1795962912427,
+    "time": 1795962912427
+  }
+}

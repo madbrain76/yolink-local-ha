@@ -1,0 +1,37 @@
+{
+  "mqtt_payload": {
+    "data": {
+      "alert": {
+        "source": "Fingerprint",
+        "type": "UnLockFailed"
+      },
+      "attributes": {
+        "autoLock": 0,
+        "enableSetButton": true,
+        "openRemind": 0,
+        "rlSet": "left",
+        "soundLevel": 2
+      },
+      "battery": 2,
+      "loraInfo": {
+        "devNetType": "D",
+        "gatewayId": "REDACTED",
+        "gateways": 1,
+        "signal": -64
+      },
+      "loraP2PHash": 0,
+      "state": {
+        "door": "closed",
+        "lock": "locked"
+      },
+      "tz": -5,
+      "version": "1807"
+    },
+    "deviceId": "LockV2-2",
+    "event": "LockV2.Report",
+    "msgid": "1796070292115",
+    "time": 1796070292117
+  },
+  "received_at": 1796070292.121613,
+  "topic": "ylsubnet/REDACTED_NET_ID/LockV2-2/report"
+}
