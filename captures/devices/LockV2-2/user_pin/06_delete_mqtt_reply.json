@@ -1,0 +1,13 @@
+{
+  "mqtt_payload": {
+    "data": {
+      "command": "delUserCredential"
+    },
+    "deviceId": "LockV2-2",
+    "event": "LockV2.userManagement",
+    "msgid": "1795962912425",
+    "time": 1795962912429
+  },
+  "received_at": 1795962912.432748,
+  "topic": "ylsubnet/REDACTED_NET_ID/LockV2-2/report"
+}

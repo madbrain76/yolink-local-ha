@@ -1,0 +1,19 @@
+{
+  "request": {
+    "method": "LockV2.userManagement",
+    "params": {
+      "command": "delTemporaryCredential",
+      "credentialId": 65
+    },
+    "targetDevice": "LockV2-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "020104",
+    "data": {},
+    "desc": "Device is busy, try again later.",
+    "method": "LockV2.userManagement",
+    "msgid": 1795946234421,
+    "time": 1795946234421
+  }
+}
