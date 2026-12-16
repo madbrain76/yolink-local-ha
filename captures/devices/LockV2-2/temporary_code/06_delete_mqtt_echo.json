@@ -1,0 +1,10 @@
+{
+  "mqtt_payload": {
+    "deviceId": "LockV2-2",
+    "event": "LockV2.userManagement",
+    "msgid": "1795946152420",
+    "time": 1795946152423
+  },
+  "received_at": 1795946152.4351308,
+  "topic": "ylsubnet/REDACTED_NET_ID/LockV2-2/report"
+}
