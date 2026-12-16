@@ -8,7 +8,8 @@ When the reviewer needs more context, add a separate **Details** section below t
 
 ## Scope Pull Requests Independently
 
-- Base each PR on current `main` and give it one purpose. Open separate PRs for features or bug fixes that can be reviewed and merged independently. Include the tests, captures, and documentation needed for that change in the same PR.
+- Base each PR on current `main` and keep it focused on one change. Include the tests, captures, and documentation needed for that change in the same PR.
+- Put unrelated bug fixes, refactors, and cleanups in separate PRs, even if you discover them while working in the same files. Include a prerequisite fix only if the main change cannot work correctly without it. Keep that fix as small as possible and explain in the PR's **Details** section what would fail without it.
 - When adding a device, leave code for existing devices unchanged where possible. If a shared change is needed, explain why and add regression coverage for the existing behavior it affects.
 - Note any refactoring worth doing later in the new-device PR's **Details** section. Authors are encouraged to submit that refactoring as a separate PR after the device support merges.
 - Avoid stacked PRs. If a dependency is unavoidable, name and link the prerequisite in the PR description. Explain why the new PR cannot stand on its own. Once the prerequisite lands, rebase on `main` so reviewers see only the remaining changes.
