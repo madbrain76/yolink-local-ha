@@ -13,7 +13,9 @@ EVENT_BUTTON = f"{DOMAIN}_event"
 # SmartRemoter press types, as named by the cloud integration's triggers.
 BUTTON_PRESS_TYPES = ("short_press", "long_press")
 # The Mini FlexFob has two buttons and the FlexFob four. A SmartRemoter whose
-# model is not listed is treated as having the FlexFob's four.
+# model is not listed is treated as having the FlexFob's four. Only YS3614-UC is
+# tested. The YS3604 and EC entries are provisional: the YS3604 count comes from
+# YoLink's documentation, and no EC variant has been seen.
 SMART_REMOTER_DEFAULT_BUTTONS = 4
 SMART_REMOTER_BUTTONS_BY_MODEL = {
     "YS3604-UC": 4,

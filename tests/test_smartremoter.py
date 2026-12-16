@@ -28,6 +28,7 @@ from homeassistant.helpers import device_registry as dr
 from custom_components.yolocal import device_trigger
 from custom_components.yolocal import event as event_platform
 from custom_components.yolocal.api import Device, DeviceEvent
+from custom_components.yolocal.api.client import YoLinkClient
 from custom_components.yolocal.const import DOMAIN, EVENT_BUTTON
 from custom_components.yolocal.coordinator import (
     YoLocalCoordinator,
@@ -65,10 +66,12 @@ def registered_fob():
     registry.devices.pop(identifiers, None)
 
 
-def make_coordinator(stored: dict | None = None) -> YoLocalCoordinator:
+def make_coordinator(
+    stored: dict | None = None, hub_clock_offset: timedelta | None = None
+) -> YoLocalCoordinator:
     coordinator = YoLocalCoordinator(
         hass=SimpleNamespace(bus=SimpleNamespace(async_fire=Mock()), data={}),
-        client=SimpleNamespace(host="127.0.0.1"),
+        client=SimpleNamespace(host="127.0.0.1", hub_clock_offset=hub_clock_offset),
         token_manager=SimpleNamespace(client_id="test"),
         session=SimpleNamespace(),
         config_entry_id="entry",
@@ -252,6 +255,138 @@ def test_unregistered_device_does_not_fire(monkeypatch, registered_fob) -> None:
     assert fired_types(coordinator) == []
 
 
+def test_press_before_registration_is_not_claimed(monkeypatch, registered_fob) -> None:
+    """A press heard during discovery must not block its copy after registration."""
+    entries = dict(registered_fob.devices)
+    registered_fob.devices.clear()
+    coordinator = make_coordinator()
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.1))
+    assert fired_types(coordinator) == []
+
+    registered_fob.devices.update(entries)
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=2))
+    assert fired_types(coordinator) == ["button_1_short_press"]
+
+    # Once delivered, the press is claimed as usual.
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=3))
+    assert fired_types(coordinator) == ["button_1_short_press"]
+
+
+def test_client_measures_hub_clock_offset() -> None:
+    client = YoLinkClient("127.0.0.1", SimpleNamespace(), SimpleNamespace())
+    assert client.hub_clock_offset is None
+
+    # The hub stamped its reply 300 s ahead of the midpoint of our round trip.
+    client._record_hub_clock({"time": 1_000_000_000_000}, 999_999_699.0, 999_999_701.0)
+    assert client.hub_clock_offset == timedelta(seconds=300)
+
+    # Replies without a usable time leave the last measurement alone.
+    for result in ({}, {"time": "soon"}, {"time": True}, ["time"]):
+        client._record_hub_clock(result, 0.0, 0.0)
+    assert client.hub_clock_offset == timedelta(seconds=300)
+
+
+@pytest.mark.parametrize(
+    ("hub_behind", "delay", "expected"),
+    [
+        # Hub clock 5 minutes slow: a press heard at once is fresh...
+        (timedelta(minutes=5), timedelta(seconds=0.1), ["button_2_long_press"]),
+        # ...and a press really 90 s late is still late.
+        (timedelta(minutes=5), timedelta(seconds=90), []),
+        # Hub clock 5 minutes fast, the same two cases.
+        (timedelta(minutes=-5), timedelta(seconds=0.1), ["button_2_long_press"]),
+        (timedelta(minutes=-5), timedelta(seconds=90), []),
+    ],
+)
+def test_press_age_allows_for_hub_clock_skew(
+    monkeypatch, hub_behind, delay, expected
+) -> None:
+    # The client measured the hub clock as running ``hub_behind`` slow.
+    coordinator = make_coordinator(hub_clock_offset=-hub_behind)
+    payload = load("mqtt_0004.json")["mqtt_payload"]
+    # The press happened at hub_time on the hub's clock, which is
+    # hub_time + hub_behind on Home Assistant's, and arrives ``delay`` later.
+    set_now(monkeypatch, hub_time(payload) + hub_behind + delay)
+    coordinator._on_device_event(DeviceEvent.from_payload(payload))
+
+    assert fired_types(coordinator) == expected
+
+
+@pytest.mark.parametrize("missing", [("time", "msgid"), ("time",), ("msgid",)])
+def test_press_without_time_and_msgid_never_fires(monkeypatch, missing) -> None:
+    """Freshness needs the hub's time and replay detection needs the msgid."""
+    coordinator = make_coordinator()
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    set_now(monkeypatch, hub_time(payload) + timedelta(seconds=0.1))
+    for key in missing:
+        payload.pop(key)
+    coordinator._on_device_event(DeviceEvent.from_payload(payload))
+    coordinator._on_device_event(DeviceEvent.from_payload(payload))
+
+    assert fired_types(coordinator) == []
+    # The packet still updates the device's state.
+    assert coordinator.get_state(DEVICE.device_id)["state"]["battery"] == 4
+
+
+def test_crash_before_claim_is_saved_can_replay_a_recent_press(monkeypatch) -> None:
+    """Home Assistant writes the replay claim about a second after a press.
+
+    If it crashes before that write, a resend of the press after restart is not
+    recognised. The README qualifies its once-only guarantee for this window;
+    the 60 s bound still stops any resend that arrives later than that.
+    """
+    first = make_coordinator()
+    first._contact_store.async_delay_save = lambda *_args: None  # never written
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    deliver(first, monkeypatch, payload, timedelta(seconds=0.1))
+    assert fired_types(first) == ["button_1_short_press"]
+
+    for delay, expected in (
+        (timedelta(seconds=30), ["button_1_short_press"]),
+        (timedelta(seconds=90), []),
+    ):
+        restarted = make_coordinator(first._contact_store.data)
+        deliver(restarted, monkeypatch, payload, delay)
+        assert fired_types(restarted) == expected
+
+
+@pytest.mark.parametrize(
+    "press",
+    [
+        {"keyMask": 1, "type": ["Press"]},
+        {"keyMask": 1, "type": {"name": "Press"}},
+        {"keyMask": 1, "type": 1},
+        {"keyMask": 1, "type": None},
+        {"keyMask": [1], "type": "Press"},
+        {"keyMask": -1, "type": "Press"},
+        {"keyMask": 1.0, "type": "Press"},
+        {"keyMask": 256, "type": "Press"},
+        "Press",
+        ["Press"],
+        None,
+    ],
+)
+def test_malformed_press_is_ignored(monkeypatch, press) -> None:
+    coordinator = make_coordinator()
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    payload["data"]["event"] = press
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.1))
+
+    assert fired_types(coordinator) == []
+    assert coordinator.get_state(DEVICE.device_id)["state"]["battery"] == 4
+
+
+@pytest.mark.parametrize("data", [["Press"], "Press", 1, None])
+def test_malformed_press_payload_is_ignored(monkeypatch, data) -> None:
+    coordinator = make_coordinator()
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    payload["data"] = data
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.1))
+
+    assert fired_types(coordinator) == []
+
+
 @pytest.mark.parametrize(
     ("press", "expected"),
     [
@@ -269,6 +404,7 @@ def test_unregistered_device_does_not_fire(monkeypatch, registered_fob) -> None:
         ({"type": "Press"}, []),
         ({"keyMask": 1, "type": "DoublePress"}, []),
         ({"keyMask": 1}, []),
+        ({"keyMask": 1, "type": ["Press"]}, []),
     ],
 )
 def test_key_mask_decoding(press, expected) -> None:
