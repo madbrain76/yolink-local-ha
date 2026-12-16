@@ -100,15 +100,21 @@ def deliver_mqtt_report(
     online: bool | None = None,
     reported_at: datetime | None = None,
     power: int = 57,
-    outlet_state: str = "open",
+    outlet_state: str | None = "open",
 ) -> None:
-    """Deliver a wire-format MQTT report through the real payload parser."""
+    """Deliver a wire-format MQTT report through the real payload parser.
+
+    ``outlet_state=None`` sends a power-only report without the switch position.
+    """
     reported_at = reported_at or datetime.now(UTC)
+    state: dict[str, object] = {"power": power, "watt": 0}
+    if outlet_state is not None:
+        state["state"] = outlet_state
     raw: dict[str, object] = {
         "deviceId": device.device_id,
         "event": "report",
         "time": int(reported_at.timestamp() * 1000),
-        "data": {"state": {"power": power, "state": outlet_state, "watt": 0}},
+        "data": {"state": state},
     }
     if online is not None:
         raw["online"] = online

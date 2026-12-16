@@ -880,7 +880,7 @@ def test_lock_marked_offline_by_000201_comes_back_on_a_successful_poll() -> None
     }
     replies: list = [None]  # None: the hub answered 000201
 
-    async def get_state(_device):
+    async def get_state(_device, **_kwargs):
         return replies.pop(0)
 
     coordinator._async_get_state_with_retry = get_state
@@ -903,7 +903,7 @@ def test_recently_heard_lock_stays_available_through_a_000201_poll() -> None:
     coordinator, device, _mqtt = lock_harness()
     coordinator._states[device.device_id]["online"] = True
 
-    async def unreachable(_device):
+    async def unreachable(_device, **_kwargs):
         return None
 
     coordinator._async_get_state_with_retry = unreachable
@@ -1029,7 +1029,7 @@ def test_partial_mqtt_read_updates_activity_without_replaying_stale_door() -> No
 def test_lock_http_contact_survives_restart(monkeypatch) -> None:
     coordinator, device, _mqtt = lock_harness()
 
-    async def healthy(_device):
+    async def healthy(_device, **_kwargs):
         return {"state": {"lock": "locked"}, "battery": 4}
 
     coordinator._async_get_state_with_retry = healthy
@@ -1040,7 +1040,7 @@ def test_lock_http_contact_survives_restart(monkeypatch) -> None:
     async def load():
         return saved
 
-    async def unreachable(_device):
+    async def unreachable(_device, **_kwargs):
         return None
 
     monkeypatch.setattr(restarted._contact_store, "async_load", load)
@@ -1056,7 +1056,7 @@ def test_incomplete_lock_read_does_not_restore_availability(reply) -> None:
     coordinator, device, _mqtt = lock_harness()
     coordinator._states[device.device_id]["online"] = False
 
-    async def read(_device):
+    async def read(_device, **_kwargs):
         return reply
 
     coordinator._async_get_state_with_retry = read

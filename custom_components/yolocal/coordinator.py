@@ -8,7 +8,7 @@ import itertools
 import json
 import logging
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from time import monotonic
@@ -231,9 +231,9 @@ class _ReadTicket:
     ``generation`` is captured when the read is queued; it changes when the
     device is removed or added again, so a read queued for the old device is
     never sent or applied for its replacement. ``version`` is captured when the
-    request is sent; it changes whenever the cached state changes, so a reply
-    without a report time can be told apart from an update that arrived while
-    the request was in flight. ``sent_at`` is the monotonic time the request
+    request is sent; it changes whenever an update from the device is applied,
+    so a reply without a report time can be told apart from an update that
+    arrived while the request was in flight. ``sent_at`` is the monotonic time the request
     went out, which orders a LockV2 reply against MQTT updates field by field.
     """
 
@@ -255,6 +255,18 @@ class _PollResult:
     state: dict[str, Any] | None
     status: str  # "ok", "unreachable", "busy", "error" or "stale"
     authoritative: bool
+
+
+@dataclass(slots=True)
+class _CommandEvidence:
+    """The fields device updates reported after a command was sent.
+
+    Only payloads that were applied are merged in, so a command can be
+    confirmed from fresh values of its own fields and never from older cached
+    ones that an unrelated update (power only, say) left in place.
+    """
+
+    state: dict[str, Any] = field(default_factory=dict)
 
 
 def _attributes_match(state: dict[str, Any], requested: dict[str, Any]) -> bool:
@@ -403,7 +415,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # are taken offline by the silence deadline; a device whose latest read
         # was accepted keeps the reply's availability, like any other device.
         self._live_reads_failing: set[str] = set()
-        self._state_versions: dict[str, int] = {}
+        # Bumped each time a device's own update (MQTT report or applied read)
+        # is applied; the coordinator's offline marks don't count.
+        self._report_versions: dict[str, int] = {}
+        # The report version of each device's latest update from a payload
+        # without a report time: a timed reply in flight can't be ordered
+        # against it.
+        self._untimed_versions: dict[str, int] = {}
+        # Per device, the fields reported since each recovering command was
+        # sent (see _async_send_command_with_transport_recovery).
+        self._command_evidence: dict[str, list[_CommandEvidence]] = {}
         self._device_generations: dict[str, int] = {}
         self._version_counter = itertools.count(1)
         self._live_lane: asyncio.Task[None] | Any | None = None
@@ -720,9 +741,21 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         read_started: float | None = None,
     ) -> dict[str, Any]:
         """Merge a command follow-up read."""
+        return self._accept_command_http_state(
+            device_id, incoming_state, read_started=read_started
+        )[0]
+
+    def _accept_command_http_state(
+        self,
+        device_id: str,
+        incoming_state: dict[str, Any],
+        *,
+        read_started: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Merge a command follow-up read; also return the part of it applied."""
         current_state = self._states.get(device_id, {})
         if self._is_older_report(current_state, incoming_state):
-            return current_state
+            return current_state, {}
         device = self._devices.get(device_id)
         accepted = (
             self._drop_superseded_lock_fields(device, incoming_state, read_started, record=True)
@@ -730,7 +763,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             else incoming_state
         )
         merged = self._merge_state_payload(current_state, accepted)
-        return self._apply_http_liveness(device_id, incoming_state, current_state, merged)
+        return (
+            self._apply_http_liveness(device_id, incoming_state, current_state, merged),
+            accepted,
+        )
 
     def _apply_http_liveness(
         self,
@@ -789,11 +825,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 "Keeping newer state for %s over a command follow-up read", device_id
             )
             return False
-        merged = self._merge_command_http_state(
+        merged, accepted = self._accept_command_http_state(
             device_id, incoming_state, read_started=ticket.sent_at
         )
         self._note_answered_read(device_id, incoming_state)
         self._update_device_state(device_id, merged)
+        self._note_reported(device_id, accepted)
         return True
 
     def _mqtt_contact_identity(self, event: DeviceEvent) -> str | None:
@@ -1054,36 +1091,59 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     def _ticket_is_current(self, ticket: _ReadTicket) -> bool:
         """Return whether a read may still be sent, or its reply applied, at all."""
+        return self._device_is_current(ticket.device_id, ticket.generation)
+
+    def _device_is_current(self, device_id: str, generation: int) -> bool:
+        """Return whether a device is still the one a read or command was for.
+
+        False once it left the hub, came back (a new generation), or YoLink is
+        stopping; nothing is then sent to it or applied for it.
+        """
         return (
             not self._shutdown
-            and ticket.device_id in self._devices
-            and self._device_generations.get(ticket.device_id, 0) == ticket.generation
+            and device_id in self._devices
+            and self._device_generations.get(device_id, 0) == generation
         )
 
     def _reply_is_superseded(
         self, ticket: _ReadTicket, incoming_state: dict[str, Any]
     ) -> bool:
-        """Return whether a newer update arrived while a reply was in flight.
+        """Return whether an update that arrived while a reply was in flight wins.
 
-        Only replies without a report time are judged this way; they cannot be
-        ordered against that update, so the update wins. A LockV2 reply is
-        ordered field by field instead (``_drop_superseded_lock_fields``), so a
-        read that predates a lock-only event still applies its door reading.
+        A reply can only be ordered against such an update by report times
+        (``_is_older_report``). A reply without one loses to any update, and a
+        reply with one loses to an update without one, since neither can be
+        shown to be newer. A LockV2 reply is ordered field by field instead
+        (``_drop_superseded_lock_fields``), so a read that predates a lock-only
+        event still applies its door reading.
         """
-        device = self._devices.get(ticket.device_id)
+        device_id = ticket.device_id
+        device = self._devices.get(device_id)
         if device is not None and device.device_type == LOCK_V2_DEVICE_TYPE:
             return False
-        return (
-            _parse_timestamp(incoming_state.get("reportAt")) is None
-            and self._state_versions.get(ticket.device_id, 0) != ticket.version
-        )
+        if self._report_versions.get(device_id, 0) == ticket.version:
+            return False
+        if _parse_timestamp(incoming_state.get("reportAt")) is None:
+            return True
+        return self._untimed_versions.get(device_id, 0) > ticket.version
 
     def _apply_poll_result(self, result: _PollResult) -> bool:
         """Merge one poll result into the cache; return whether the state changed.
 
         A result read under a stale ticket changes nothing: not the state, the
-        backoff, nor the offline grace.
+        backoff, nor the offline grace. A reply that can't be applied is logged
+        and skipped, so it never stops the other devices of a refresh, the live
+        lane or a discovery pass.
         """
+        try:
+            return self._apply_poll_result_unguarded(result)
+        except Exception:
+            _LOGGER.warning(
+                "Failed to apply getState for %s", result.ticket.device_id, exc_info=True
+            )
+            return False
+
+    def _apply_poll_result_unguarded(self, result: _PollResult) -> bool:
         ticket = result.ticket
         device_id = ticket.device_id
         if result.status == "stale" or not self._ticket_is_current(ticket):
@@ -1161,6 +1221,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._note_answered_read(device_id, incoming_state)
         refreshed = self._apply_http_liveness(device_id, observed, current_state, merged)
         self._store_state(device_id, refreshed)
+        self._note_reported(device_id, incoming_state)
         if (
             incoming_state.get("online") is False
             and current_state.get("online", True)
@@ -1178,9 +1239,26 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         return True
 
     def _store_state(self, device_id: str, state: dict[str, Any]) -> None:
-        """Store a device state and mark it as a newer version."""
+        """Store a device state."""
         self._states[device_id] = state
-        self._state_versions[device_id] = next(self._version_counter)
+
+    def _note_reported(self, device_id: str, payload: dict[str, Any]) -> None:
+        """Record the device payload behind the state that was just stored.
+
+        Every path that applies a device's reported state (MQTT reports,
+        polls, discovery and command reads) calls this right after storing it,
+        with only the fields it applied. It makes a newer report version, which
+        supersedes a reply without a report time still in flight; the
+        coordinator's own changes (an offline mark, a placeholder) never do. A
+        payload without a report time also marks an update that a timed reply
+        in flight can't be ordered against, and the fields feed any command
+        waiting for fresh evidence.
+        """
+        self._report_versions[device_id] = next(self._version_counter)
+        if _parse_timestamp(payload.get("reportAt")) is None:
+            self._untimed_versions[device_id] = self._report_versions.get(device_id, 0)
+        for evidence in self._command_evidence.get(device_id, ()):
+            evidence.state = self._merge_state_payload(evidence.state, payload)
 
     async def _async_read_state(
         self,
@@ -1193,7 +1271,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         Every live read (polling, discovery and command follow-ups) goes through
         the same lock, because the hub answers those queries one at a time. The
         ticket is checked when the read's turn comes, so a read queued for a
-        device that has since left or come back is never sent, and the state
+        device that has since left or come back is never sent, and the report
         version is captured just before the request goes out.
 
         Raises _StaleReadError when the read was dropped instead of sent.
@@ -1209,11 +1287,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Send one ticketed getState (with its retries) if the ticket is current."""
         if not self._ticket_is_current(ticket):
             raise _StaleReadError(ticket.device_id)
-        ticket.version = self._state_versions.get(ticket.device_id, 0)
+        ticket.version = self._report_versions.get(ticket.device_id, 0)
         ticket.sent_at = monotonic()
-        if attempts == 3:
-            return await self._async_get_state_with_retry(device)
-        return await self._async_get_state_with_retry(device, attempts=attempts)
+        return await self._async_get_state_with_retry(
+            device, attempts=attempts, ticket=ticket
+        )
 
     async def _async_refresh_device_state(
         self,
@@ -1221,10 +1299,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         ticket: _ReadTicket,
         attempts: int = 3,
     ) -> _PollResult:
-        """Fetch one device state and return it with reliability flags.
+        """Fetch one device state and return it as a ticketed poll result.
 
-        The last flag reports whether the hub returned any contents at all.
-        Check the raw payload because normalization can add ``online``.
+        ``authoritative`` reports whether the hub returned any contents at all.
+        It is checked on the raw payload because normalization can add
+        ``online``.
         """
         device_id = device.device_id
 
@@ -1237,6 +1316,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             state = await self._async_read_state(device, ticket, attempts)
             if state is None:
                 return result(None, "unreachable")
+            # Normalized here, so a malformed reply fails this device's read
+            # only, never the refresh or discovery pass it belongs to.
+            normalized = self._normalize_http_state(state, device)
         except _StaleReadError:
             return result(None, "stale")
         except ApiError as err:
@@ -1248,7 +1330,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._log_get_state_failure(device_id, device, err)
             return result(None, "error")
 
-        return result(self._normalize_http_state(state, device), "ok", bool(state))
+        return result(normalized, "ok", bool(state))
 
     def _log_get_state_failure(self, device_id: str, device: Device, err: Exception) -> None:
         """Log a failed getState with the cached state that it leaves in place."""
@@ -1306,8 +1388,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self,
         device: Device,
         attempts: int = 3,
+        *,
+        ticket: _ReadTicket | None = None,
     ) -> dict[str, Any] | None:
-        """Fetch device state, tolerating transient hub-to-device failures."""
+        """Fetch device state, tolerating transient hub-to-device failures.
+
+        With a ticket, each retry is sent only while the ticket is current, so
+        a device that left or came back stops using the shared live-read lock.
+        """
         for attempt in range(1, attempts + 1):
             try:
                 return await self._client.get_state(device)
@@ -1316,6 +1404,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     raise
                 if attempt < attempts:
                     await asyncio.sleep(1)
+                    if ticket is not None and not self._ticket_is_current(ticket):
+                        raise _StaleReadError(ticket.device_id) from None
                     continue
                 _LOGGER.debug(
                     "Device state temporarily unavailable for %s: code=000201",
@@ -1329,8 +1419,18 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device: Device,
         params: dict[str, Any],
         attempts: int = 3,
+        *,
+        generation: int | None = None,
     ) -> dict[str, Any]:
-        """Set device state, retrying transient hub-to-device failures."""
+        """Set device state, retrying transient hub-to-device failures.
+
+        ``generation`` is the device generation the command was issued for. A
+        retry is sent, and a final failure marks the device offline, only while
+        the device is still that one; otherwise the last error is raised.
+        """
+        device_id = device.device_id
+        if generation is None:
+            generation = self._device_generations.get(device_id, 0)
         for attempt in range(1, attempts + 1):
             try:
                 return await self._client.set_state(device, params)
@@ -1339,11 +1439,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     raise
                 if attempt < attempts:
                     await asyncio.sleep(1)
-                    continue
-                self._update_device_state(
-                    device.device_id,
-                    {**self._states.get(device.device_id, {}), "online": False},
-                )
+                    if self._device_is_current(device_id, generation):
+                        continue
+                    raise
+                if self._device_is_current(device_id, generation):
+                    self._update_device_state(
+                        device_id,
+                        {**self._states.get(device_id, {}), "online": False},
+                    )
                 raise
         raise RuntimeError("Failed to set device state")
 
@@ -1355,42 +1458,56 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Send a command, recovering one ambiguous transport failure.
 
         After a timeout the command may or may not have reached the device. It
-        is sent again only when the newest state does not show it, whether that
-        state came from the follow-up read or from an update (such as MQTT) that
-        arrived after the command went out and superseded the read.
+        is confirmed only by fresh evidence: an update applied after it was sent
+        (the follow-up read, or MQTT) that reports the command's own fields with
+        the requested values. Otherwise it is sent once more, but only to the
+        device it was issued for: the generation is taken before the first
+        setState, so a device that left or came back is never written again.
         """
         device_id = device.device_id
-        version_at_send = self._state_versions.get(device_id, 0)
+        generation = self._device_generations.get(device_id, 0)
+        evidence = _CommandEvidence()
+        self._command_evidence.setdefault(device_id, []).append(evidence)
         try:
-            return await self._async_set_state_with_retry(device, params)
-        except (TimeoutError, aiohttp.ClientConnectionError) as err:
-            if hasattr(self._client, "switch_host"):
-                self._client.switch_host()
-            await asyncio.sleep(SET_STATE_TRANSPORT_RETRY_DELAY)
-            ticket = self._queue_read(device_id)
             try:
-                state = await self._async_read_state(device, ticket, attempts=1)
-                if state is not None:
-                    self._apply_command_readback(device, ticket, state)
-            except _StaleReadError:
-                # The device left the hub or YoLink is stopping: do not resend.
-                raise err from None
-            except Exception:
-                _LOGGER.debug(
-                    "Failed to verify state after transport error for %s",
-                    device.name,
-                    exc_info=True,
+                return await self._async_set_state_with_retry(
+                    device, params, generation=generation
                 )
-            state_changed = self._state_versions.get(device_id, 0) != version_at_send
-            if state_changed and self._state_matches_command(
-                self._states.get(device_id, {}), params
-            ):
-                return {}
+            except (TimeoutError, aiohttp.ClientConnectionError) as err:
+                if hasattr(self._client, "switch_host"):
+                    self._client.switch_host()
+                await asyncio.sleep(SET_STATE_TRANSPORT_RETRY_DELAY)
+                ticket = _ReadTicket(device_id, generation)
+                try:
+                    state = await self._async_read_state(device, ticket, attempts=1)
+                    if state is not None:
+                        self._apply_command_readback(device, ticket, state)
+                except _StaleReadError:
+                    # The device left the hub or YoLink is stopping: do not resend.
+                    raise err from None
+                except Exception:
+                    _LOGGER.debug(
+                        "Failed to verify state after transport error for %s",
+                        device.name,
+                        exc_info=True,
+                    )
+                if not self._device_is_current(device_id, generation):
+                    raise err from None
+                if self._state_matches_command(evidence.state, params):
+                    return {}
 
-            try:
-                return await self._async_set_state_with_retry(device, params, attempts=1)
-            except (TimeoutError, aiohttp.ClientConnectionError):
-                raise err from None
+                try:
+                    return await self._async_set_state_with_retry(
+                        device, params, attempts=1, generation=generation
+                    )
+                except (TimeoutError, aiohttp.ClientConnectionError):
+                    raise err from None
+        finally:
+            pending = self._command_evidence.get(device_id, [])
+            if evidence in pending:
+                pending.remove(evidence)
+            if not pending:
+                self._command_evidence.pop(device_id, None)
 
     def _state_matches_command(
         self,
@@ -1684,6 +1801,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         finally:
             self._applying_events.pop(device_id, None)
         if not state_only:
+            # A read echo or rejected operation is no fresh evidence (above).
+            self._note_reported(device_id, normalized_event)
             self._dispatch_device_event(device, event.event, event_data)
 
     def _order_lock_event(
@@ -1796,6 +1915,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         merged = self._battery_liveness_state(event.device_id, merged, previous)
         if _went_offline(previous, merged):
             self._log_device_unavailable(event.device_id, "mqtt", "event", previous)
+        # Not noted as a reported payload: historical samples are ordered per
+        # measurement by their own sample times, not against replies in flight.
         self._update_device_state(event.device_id, merged)
         self.hass.bus.async_fire(
             EVENT_DATA_RECORD,
@@ -2053,6 +2174,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         candidates = (device_contact_timestamp(state), self.last_contact_at(device_id))
         return max((c for c in candidates if c is not None), default=None)
+
     def _lock_heard_recently(self, device_id: str) -> bool:
         """Whether a LockV2 has had device contact within LOCK_OFFLINE_GRACE."""
         device = self._devices.get(device_id)
@@ -2401,7 +2523,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         for device in added_devices:
             # The initial read is applied like a poll result, so an MQTT update
-            # that arrives while it waits for the live-read lock is kept.
+            # that arrives while it waits for the live-read lock is kept, and a
+            # reply that fails to normalize or apply affects only this device:
+            # it gets a placeholder and the listeners below are still notified.
             ticket = self._queue_read(device.device_id)
             result = await self._async_refresh_device_state(device, ticket, attempts=1)
             if result.status == "stale":
@@ -2433,7 +2557,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._last_good_read.pop(device_id, None)
         self._tracking_started.pop(device_id, None)
         self._live_reads_failing.discard(device_id)
-        self._state_versions.pop(device_id, None)
+        self._report_versions.pop(device_id, None)
+        self._untimed_versions.pop(device_id, None)
+        # A command still recovering for the old device must not take the
+        # replacement's updates as evidence (it stops on the generation anyway).
+        self._command_evidence.pop(device_id, None)
         self._device_generations[device_id] = self._device_generations.get(device_id, 0) + 1
 
     def _mark_hub_api_available(self) -> None:
@@ -2652,8 +2780,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device = self._devices.get(device_id)
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
+        # Taken before the first setState: the follow-up read stays with the
+        # device the command was for, even if it is removed and added again.
+        generation = self._device_generations.get(device_id, 0)
         result = await self._async_send_command_with_transport_recovery(device, params)
-        ticket = self._queue_read(device_id)
+        ticket = _ReadTicket(device_id, generation)
         try:
             state = await self._async_read_state(device, ticket)
             if state is not None:
