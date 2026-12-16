@@ -47,6 +47,14 @@ Inspect **every file**, including filenames and metadata, before staging, attach
 - Use consistent aliases across related files, including device relationships and MQTT topics. Preserve the field names, types, and ordering needed to reproduce the behavior. If a test needs to distinguish two secrets, use two distinct synthetic values, consistent across files; a single redaction placeholder would make them look equal.
 - Review the staged diff as well as the files. If a real secret was pushed or posted, notify the maintainer and revoke or rotate it. Deleting it in a later commit does not remove it from history.
 
+## Avoid Speculative Fallbacks
+
+Don't substitute a default value, reuse another model's conversion, or switch to an alternate command just because the expected data is missing or unrecognized. Show the value as unknown or report the failure rather than guessing.
+
+Add a fallback only when sanitized captures from a real device using the YoLink Local Hub API show both what triggers it and why the alternate behavior is correct. Include a regression test that replays those captures. Synthetic tests can cover edge cases, but they don't establish how a hub or device behaves in the field.
+
+Keeping a previously verified value when a partial update omits it is not a speculative fallback, provided there is no evidence that the value changed or is no longer valid.
+
 ## Review Criteria
 
 | Area | What reviewers look for |
