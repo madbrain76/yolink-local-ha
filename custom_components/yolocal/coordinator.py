@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from time import monotonic
@@ -40,6 +41,8 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+# Called with the devices to build entities for (new devices, and known ones a
+# later scan identified with another model) and the devices that were removed.
 type DeviceRegistryListener = Callable[[list[Device], list[Device]], None]
 type DeviceEventListener = Callable[[str, dict[str, Any]], None]
 
@@ -267,6 +270,28 @@ def _keep_current_fields(
     else:
         nested.pop("attributes", None)
     return {**incoming, "state": nested}
+
+
+# WaterMeterController attributes its readings are converted with.
+WATER_METER_CONVERSION_ATTRIBUTES = ("meterStepFactor", "meterUnit")
+
+
+def _keep_conversion_attributes(existing: Any, incoming: Any) -> dict[str, Any] | None:
+    """Return incoming attributes with the known conversion inputs it left out.
+
+    An update whose `attributes` carries only some fields must not drop the
+    known meter unit or step factor, or every reading turns unknown. A value
+    the update does carry, even a changed one, wins. Returns None when there is
+    nothing to keep.
+    """
+    if not isinstance(existing, dict) or not isinstance(incoming, dict):
+        return None
+    kept = {
+        key: existing[key]
+        for key in WATER_METER_CONVERSION_ATTRIBUTES
+        if key in existing and key not in incoming
+    }
+    return {**incoming, **kept} if kept else None
 
 
 def _with_attributes(state: dict[str, Any], confirmed: dict[str, Any]) -> dict[str, Any]:
@@ -1841,7 +1866,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return None
         if isinstance(event_state, dict):
             if isinstance(existing_state, dict):
-                return {**existing_state, **event_state}
+                merged = {**existing_state, **event_state}
+                attributes = _keep_conversion_attributes(
+                    existing_state.get("attributes"), event_state.get("attributes")
+                )
+                if attributes is not None:
+                    merged["attributes"] = attributes
+                return merged
             return event_state
         if isinstance(existing_state, dict):
             return {**existing_state, "state": event_state}
@@ -1965,7 +1996,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self.async_set_updated_data(refreshed_states)
 
     async def _async_refresh_devices(self) -> bool:
-        """Refresh the device registry and notify listeners if membership changed."""
+        """Refresh the device registry; notify listeners if membership or a model changed."""
         try:
             devices = await self._client.get_devices()
         except Exception as err:
@@ -1974,21 +2005,32 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return False
 
         self._mark_hub_api_available()
-        new_devices = {device.device_id: device for device in devices}
+        new_devices = {
+            device.device_id: self._keep_known_model(device) for device in devices
+        }
         self._discovery_hinted.difference_update(new_devices)
-        if set(new_devices) == set(self._devices):
-            self._devices = new_devices
-            return False
-
         existing_device_ids = set(self._devices)
         added_ids = sorted(set(new_devices) - existing_device_ids)
         removed_ids = sorted(existing_device_ids - set(new_devices))
+        # A device list can leave a model out and a later one name it. The
+        # model decides how readings convert and which entities a device has.
+        remodeled_ids = sorted(
+            device_id
+            for device_id in set(new_devices) & existing_device_ids
+            if new_devices[device_id].model != self._devices[device_id].model
+        )
+        if not (added_ids or removed_ids or remodeled_ids):
+            self._devices = new_devices
+            return False
+
         added_devices = [new_devices[device_id] for device_id in added_ids]
         removed_devices = [self._devices[device_id] for device_id in removed_ids]
+        remodeled_devices = [new_devices[device_id] for device_id in remodeled_ids]
         _LOGGER.info(
-            "Device registry changed; added=%s removed=%s.",
+            "Device registry changed; added=%s removed=%s model changed=%s.",
             added_ids,
             removed_ids,
+            remodeled_ids,
         )
         self._devices = new_devices
 
@@ -2023,12 +2065,24 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         for listener in list(self._device_registry_listeners):
             try:
-                listener(added_devices, removed_devices)
+                listener(added_devices + remodeled_devices, removed_devices)
             except Exception:
                 _LOGGER.exception("Device registry listener failed")
 
         self.async_set_updated_data(self._states.copy())
         return True
+
+    def _keep_known_model(self, device: Device) -> Device:
+        """Return a listed device, keeping its known model if the list left it out.
+
+        A device list without the model tells nothing new. Dropping a known
+        model would switch the meter conversion back and churn the device's
+        entities, so only a list that names a model changes it.
+        """
+        known = self._devices.get(device.device_id)
+        if device.model is not None or known is None or known.model is None:
+            return device
+        return replace(device, model=known.model, display_type=known.display_type)
 
     def _mark_hub_api_available(self) -> None:
         """Clear coordinator update error after a successful hub API call."""

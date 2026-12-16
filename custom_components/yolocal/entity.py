@@ -41,6 +41,10 @@ async def async_setup_device_entities(
     """
     coordinator: YoLocalCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities_by_device_id: dict[str, list[Entity]] = {}
+    # The model each device's entities were built for. A later scan can
+    # identify a model the first device list left out, which changes the
+    # entities the device should have.
+    built_models: dict[str, str | None] = {}
 
     async def _remove_entities(entities: list[Entity]) -> None:
         removed: list[str] = []
@@ -56,11 +60,16 @@ async def async_setup_device_entities(
         new_entities: list[Entity] = []
         for device in devices:
             existing = entities_by_device_id.get(device.device_id)
-            if existing is not None and (
-                refresh_needed is None
-                or not refresh_needed(coordinator, device, existing)
+            if (
+                existing is not None
+                and built_models.get(device.device_id) == device.model
+                and (
+                    refresh_needed is None
+                    or not refresh_needed(coordinator, device, existing)
+                )
             ):
                 continue
+            built_models[device.device_id] = device.model
             built = list(build_entities(coordinator, device))
             if existing is None:
                 entities_by_device_id[device.device_id] = built
@@ -88,6 +97,7 @@ async def async_setup_device_entities(
     async def remove_devices(device_ids: list[str]) -> None:
         removed: list[str] = []
         for device_id in device_ids:
+            built_models.pop(device_id, None)
             for entity in entities_by_device_id.pop(device_id, []):
                 if isinstance(entity, YoLocalEntity):
                     entity_id = getattr(entity, "entity_id", None)
@@ -178,8 +188,20 @@ class YoLocalEntity(CoordinatorEntity[YoLocalCoordinator]):
     ) -> None:
         """Initialize the entity."""
         super().__init__(coordinator)
-        self._device = device
+        self._created_for = device
         self._attr_unique_id = device.device_id
+
+    @property
+    def _device(self) -> Device:
+        """Return the hub's current details for this entity's device.
+
+        A later scan can identify a device the first device list did not (its
+        model), so readings and model checks follow the newest details rather
+        than the ones the entity was created with.
+        """
+        return self.coordinator.devices.get(
+            self._created_for.device_id, self._created_for
+        )
 
     @property
     def device_info(self) -> DeviceInfo:

@@ -283,9 +283,13 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
         if self._parent:
             if isinstance(value, dict):
                 value = value.get(self._key)
-            elif not (self._parent == "dailyUsage" and self._key == "amount"):
-                # Models such as the YS5018-UC send dailyUsage as a bare count
-                # with no usage count, so only the amount can read it.
+            elif not (
+                self._parent == "dailyUsage"
+                and self._key == "amount"
+                and sends_bare_daily_usage(self._device.model)
+            ):
+                # Only a model that sends dailyUsage as a bare count (the
+                # YS5018-UC) has it read as the amount; others keep no value.
                 value = None
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return None

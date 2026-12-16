@@ -27,6 +27,7 @@ from custom_components.yolocal.binary_sensor import (
     async_setup_entry as async_setup_binary_sensor_entry,
 )
 from custom_components.yolocal.const import DOMAIN
+from custom_components.yolocal.entity import YoLocalEntity
 from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
     YoLocalWaterMeterReadingSensor,
@@ -659,3 +660,201 @@ def test_water_meter_new_mqtt_event_recovers_inferred_contact() -> None:
 def _parse_timestamp_for_test(value: str) -> datetime:
     """Parse the coordinator's serialized UTC timestamp in test assertions."""
     return datetime.fromisoformat(value)
+
+
+def _flowsmart_event(capture_name: str, data: dict, *, later_ms: int = 1000) -> DeviceEvent:
+    """Build an MQTT report for the FlowSmart capture device with other contents."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2" / capture_name).read_text())
+    payload = copy.deepcopy(capture["mqtt_payload"])
+    payload["event"] = "WaterMeterController.Report"
+    payload["time"] += later_ms
+    payload["data"] = data
+    return DeviceEvent.from_payload(payload)
+
+
+def _flowsmart_meter_readings(coordinator, device) -> tuple[float, float]:
+    readings = {
+        entity._key if entity._parent is None else f"{entity._parent}_{entity._key}": entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterMeterReadingSensor)
+    }
+    return readings["meter"].native_value, readings["dailyUsage_amount"].native_value
+
+
+@pytest.mark.parametrize(
+    ("partial_attributes", "expected_liters"),
+    [
+        # The unit is left out: the known liters unit is kept.
+        ({"meterStepFactor": 10}, (259863.3, 461.0)),
+        # The step factor is left out: the known factor is kept.
+        ({"meterUnit": 3}, (259863.3, 461.0)),
+        # An explicit unit change wins: 1 gallon is 3.785411784 L.
+        ({"meterStepFactor": 10, "meterUnit": 0}, (259863.3 * 3.785411784, 461.0 * 3.785411784)),
+    ],
+)
+def test_partial_attributes_update_keeps_the_known_meter_unit(
+    monkeypatch, partial_attributes: dict, expected_liters: tuple[float, float]
+) -> None:
+    """An MQTT update whose attributes leave out the unit or factor keeps the readings."""
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
+    )
+    coordinator._devices[device.device_id] = device
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx((259863.3, 461.0))
+
+    coordinator._on_device_event(
+        _flowsmart_event("mqtt_0001.json", {"attributes": dict(partial_attributes)})
+    )
+
+    attributes = coordinator.get_state(device.device_id)["state"]["attributes"]
+    assert {key: attributes[key] for key in partial_attributes} == partial_attributes
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx(expected_liters)
+
+
+def test_http_poll_with_partial_attributes_keeps_the_known_meter_unit() -> None:
+    """The HTTP merge keeps the unit the same way, since every path merges through it."""
+    _device, readings = _flowsmart_readings()
+    meter = next(entity for uid, entity in readings.items() if uid.endswith("_meter"))
+    coordinator = meter.coordinator
+    device_id = meter._device.device_id
+    partial = coordinator._normalize_http_state(
+        {"attributes": {"meterStepFactor": 10}}, meter._device
+    )
+
+    coordinator._states[device_id] = coordinator._merge_state_payload(
+        coordinator.get_state(device_id), partial
+    )
+
+    assert meter.native_value == pytest.approx(254509.6)
+
+
+@pytest.mark.parametrize("model", ["YS5009-UC", None])
+def test_bare_daily_usage_count_is_read_only_on_the_ys5018(model: str | None) -> None:
+    """The YS5009-UC and unknown models keep main's behaviour: a bare count has no value."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    payload = copy.deepcopy(capture["response"]["data"])
+    payload["attributes"]["meterStepFactor"] = 1117
+    assert isinstance(payload["dailyUsage"], int)
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model=model)
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = coordinator._normalize_http_state(payload, device)
+    readings = {
+        entity._attr_unique_id: entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterMeterReadingSensor)
+    }
+
+    assert readings[f"{device.device_id}_dailyUsage_amount"].native_value is None
+    assert readings[f"{device.device_id}_dailyUsage_times"].native_value is None
+    # The meter itself still reads with the YS5009-UC conversion.
+    assert readings[f"{device.device_id}_meter"].native_value is not None
+
+
+def test_scan_that_identifies_a_ys5018_refreshes_its_readings_and_entities(monkeypatch) -> None:
+    """A later device list naming the model converts readings and swaps entities in place.
+
+    The first list left the model out, so the device got the YS5009-UC
+    conversion and alarm set. Once a scan names the YS5018-UC, the same entity
+    objects (same unique IDs, so the same entity IDs) convert as a YS5018-UC,
+    the FlowSmart alarms are added, and the rows a YS5018-UC never reports go,
+    as they would after a reload.
+    """
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    device_id = make_device_id("flowsmart")
+    unidentified = make_device(device_id=device_id, device_type="WaterMeterController", model=None)
+    coordinator._devices[device_id] = unidentified
+    coordinator._states[device_id] = coordinator._normalize_http_state(
+        capture["response"]["data"], unidentified
+    )
+    removed: list[str] = []
+
+    async def fake_remove(self) -> None:
+        removed.append(self.unique_id)
+
+    monkeypatch.setattr(YoLocalEntity, "async_remove_from_hass", fake_remove)
+    added: list = []
+    asyncio.run(async_setup_sensor_entry(hass, entry, added.extend))
+    asyncio.run(async_setup_binary_sensor_entry(hass, entry, added.extend))
+    by_unique_id = {entity.unique_id: entity for entity in added}
+    meter = by_unique_id[f"{device_id}_meter"]
+    daily = by_unique_id[f"{device_id}_dailyUsage_amount"]
+    assert meter.native_value == pytest.approx(254.5096)  # raw x 10 / 100000
+    assert daily.native_value is None
+    assert f"{device_id}_alarm_highTemp" not in by_unique_id
+
+    identified = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
+
+    async def get_devices() -> list[Device]:
+        return [identified]
+
+    coordinator._client = SimpleNamespace(get_devices=get_devices, host="127.0.0.1")
+    assert asyncio.run(coordinator._async_refresh_devices()) is True
+    for coro in hass._scheduled_coroutines:
+        asyncio.run(coro)
+
+    assert meter.native_value == pytest.approx(254509.6)
+    assert daily.native_value == pytest.approx(0.1)
+    alarms = {
+        entity.unique_id
+        for entity in added
+        if isinstance(entity, YoLocalWaterMeterAlarmSensor) and entity.unique_id not in removed
+    }
+    assert alarms == {
+        f"{device_id}_alarm_{alarm_type}" for alarm_type, _name in YS5018_WATER_METER_ALARMS
+    }
+    assert set(removed) == {f"{device_id}_dailyUsage_times"} | {
+        f"{device_id}_alarm_{alarm_type}"
+        for alarm_type, _name in WATER_METER_ALARMS
+        if alarm_type not in {alarm for alarm, _name in YS5018_WATER_METER_ALARMS}
+    }
+    # Entities that apply to both models are the same objects, never rebuilt.
+    assert len(added) == len({id(entity) for entity in added})
+    assert {f"{device_id}_meter", f"{device_id}_alarm_leak"} <= {
+        entity.unique_id for entity in added if entity.unique_id not in removed
+    }
+
+
+def test_scan_without_the_model_keeps_the_known_ys5018(monkeypatch) -> None:
+    """A later list that leaves the model out changes nothing: no rebuild, same conversion."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    device_id = make_device_id("flowsmart")
+    identified = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device_id] = identified
+    coordinator._states[device_id] = coordinator._normalize_http_state(
+        capture["response"]["data"], identified
+    )
+    removed: list[str] = []
+
+    async def fake_remove(self) -> None:
+        removed.append(self.unique_id)
+
+    monkeypatch.setattr(YoLocalEntity, "async_remove_from_hass", fake_remove)
+    added: list = []
+    asyncio.run(async_setup_sensor_entry(hass, entry, added.extend))
+    asyncio.run(async_setup_binary_sensor_entry(hass, entry, added.extend))
+    built = len(added)
+    meter = next(entity for entity in added if entity.unique_id == f"{device_id}_meter")
+
+    async def get_devices() -> list[Device]:
+        return [make_device(device_id=device_id, device_type="WaterMeterController", model=None)]
+
+    coordinator._client = SimpleNamespace(get_devices=get_devices, host="127.0.0.1")
+    assert asyncio.run(coordinator._async_refresh_devices()) is False
+    for coro in hass._scheduled_coroutines:
+        asyncio.run(coro)
+
+    assert coordinator.devices[device_id].model == "YS5018-UC"
+    assert meter.native_value == pytest.approx(254509.6)
+    assert len(added) == built
+    assert removed == []

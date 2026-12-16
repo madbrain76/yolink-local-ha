@@ -60,20 +60,21 @@ YS5018_RETIRABLE_ALARM_SUFFIXES = tuple(
 )
 
 
+def reports_ys5018_alarms(model: str | None) -> bool:
+    """Return whether the hub identifies a model with the YS5018-UC alarm set."""
+    return model is not None and model.startswith("YS5018")
+
+
 def retirable_alarm_suffixes(device: Device) -> tuple[str, ...]:
     """Return the alarm rows to retire for a device: only on an identified YS5018-UC."""
-    if (
-        device.device_type == "WaterMeterController"
-        and device.model is not None
-        and device.model.startswith("YS5018")
-    ):
+    if device.device_type == "WaterMeterController" and reports_ys5018_alarms(device.model):
         return YS5018_RETIRABLE_ALARM_SUFFIXES
     return ()
 
 
 def water_meter_alarms(model: str | None) -> tuple[tuple[str, str], ...]:
     """Return the alarm flags a WaterMeterController model reports."""
-    if model is not None and model.startswith("YS5018"):
+    if reports_ys5018_alarms(model):
         return YS5018_WATER_METER_ALARMS
     return WATER_METER_ALARMS
 
