@@ -24,6 +24,61 @@ from .coordinator import (
 from .entity import YoLocalEntity, async_setup_device_entities, device_attributes
 
 METER_STEP_FACTOR_SCALE = 100_000
+# WaterMeterController models whose meterStepFactor is steps per meterUnit, so a
+# raw count converts as raw / factor in that unit. Confirmed for the YS5018-UC by
+# captures/devices/WaterMeterController-2; every other model keeps the scaled
+# step size (raw x factor / METER_STEP_FACTOR_SCALE) until captures show otherwise.
+STEPS_PER_UNIT_MODELS = ("YS5018",)
+# Liters per WaterMeterController meterUnit code (the codes yolink-api uses).
+METER_UNIT_LITERS: dict[int, float] = {
+    0: 3.785411784,  # US gallon
+    1: 2831.6846592,  # hundred cubic feet
+    2: 1000.0,  # cubic meter
+    3: 1.0,  # liter
+}
+# WaterMeterController models that send dailyUsage as a bare count, so they have
+# no Daily usage count.
+BARE_DAILY_USAGE_MODELS = ("YS5018",)
+
+
+def is_steps_per_unit_model(model: str | None) -> bool:
+    """Return whether the hub identifies a steps-per-unit model (YS5018-UC)."""
+    return model is not None and model.startswith(STEPS_PER_UNIT_MODELS)
+
+
+def sends_bare_daily_usage(model: str | None) -> bool:
+    """Return whether the hub identifies a model that has no Daily usage count."""
+    return model is not None and model.startswith(BARE_DAILY_USAGE_MODELS)
+
+
+def water_meter_volume(
+    raw: int | float,
+    factor: int | float,
+    model: str | None,
+    meter_unit: object = None,
+) -> float | None:
+    """Convert a raw WaterMeterController count into liters.
+
+    There is no reading until the hub names the model: the YS5018-UC and the
+    other models convert the same count about 1000x apart, and a guess that is
+    corrected later would show as usage in Home Assistant's statistics.
+    """
+    if model is None:
+        return None
+    if is_steps_per_unit_model(model):
+        liters = (
+            METER_UNIT_LITERS.get(meter_unit)
+            if isinstance(meter_unit, int) and not isinstance(meter_unit, bool)
+            else None
+        )
+        if factor <= 0 or liters is None:
+            # Without a positive factor and a known unit there is no safe reading.
+            return None
+        return raw / factor * liters
+    # Every other model keeps the conversion this integration has always used.
+    if factor <= 0:
+        return None
+    return raw * factor / METER_STEP_FACTOR_SCALE
 
 
 def _device_has_battery(coordinator: YoLocalCoordinator, device) -> bool:
@@ -153,6 +208,7 @@ def build_sensor_entities(
         if _lock_has_open_remind(coordinator, device):
             entities.append(YoLocalLockOpenRemindSensor(coordinator, device))
     elif device.device_type == "WaterMeterController":
+        bare_daily_usage = sends_bare_daily_usage(device.model)
         entities.extend(
             YoLocalWaterMeterReadingSensor(coordinator, device, key, name, parent)
             for key, name, parent in (
@@ -162,6 +218,7 @@ def build_sensor_entities(
                 ("amount", "Recent usage", "recentUsage"),
                 ("duration", "Recent usage duration", "recentUsage"),
             )
+            if not (bare_daily_usage and key == "times")
         )
 
     return entities
@@ -179,8 +236,21 @@ async def async_setup_entry(
         async_add_entities,
         build_sensor_entities,
         refresh_needed=_sensor_discovery_needed,
-        retirable_suffixes=("_battery",),
+        retirable_suffixes=_retirable_sensor_suffixes,
+        retire_domain="sensor",
     )
+
+
+def _retirable_sensor_suffixes(device) -> tuple[str, ...]:
+    """Return the sensor rows to retire for a device.
+
+    The Daily usage count row is retired only once the hub identifies the device
+    as a model that sends dailyUsage as a bare count (the YS5018-UC), the same
+    test that decides the row is not built.
+    """
+    if device.device_type == "WaterMeterController" and sends_bare_daily_usage(device.model):
+        return ("_battery", "_dailyUsage_times")
+    return ("_battery",)
 
 
 class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
@@ -210,6 +280,16 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
         self._attr_unique_id = f"{device.device_id}_{suffix}"
 
     @property
+    def _model(self) -> str | None:
+        """Return the model the hub identifies now.
+
+        A later scan can name a model the first device list left out. The
+        entity is kept then (same unique ID), so its conversion follows the
+        coordinator's device rather than the one it was created with.
+        """
+        return self.coordinator.devices.get(self._device.device_id, self._device).model
+
+    @property
     def native_value(self) -> int | float | None:
         value = (
             self.state_value(self._parent, fallback=True)
@@ -217,17 +297,30 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
             else self.state_value(self._key)
         )
         if self._parent:
-            value = value.get(self._key) if isinstance(value, dict) else None
+            if isinstance(value, dict):
+                value = value.get(self._key)
+            elif not (
+                self._parent == "dailyUsage"
+                and self._key == "amount"
+                and sends_bare_daily_usage(self._model)
+            ):
+                # Only a model that sends dailyUsage as a bare count (the
+                # YS5018-UC) has it read as the amount; others keep no value.
+                value = None
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return None
         if self._key not in {"meter", "amount"}:
             return value
 
         attributes = self.state_value("attributes", fallback=True)
-        factor = attributes.get("meterStepFactor") if isinstance(attributes, dict) else None
-        if not isinstance(factor, (int, float)) or isinstance(factor, bool) or factor <= 0:
+        if not isinstance(attributes, dict):
             return None
-        return value * factor / METER_STEP_FACTOR_SCALE
+        factor = attributes.get("meterStepFactor")
+        if not isinstance(factor, (int, float)) or isinstance(factor, bool):
+            return None
+        return water_meter_volume(
+            value, factor, self._model, attributes.get("meterUnit")
+        )
 
 
 class YoLocalLockOpenRemindSensor(YoLocalEntity, SensorEntity):
