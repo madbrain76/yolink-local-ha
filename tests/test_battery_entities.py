@@ -7,6 +7,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import entity_registry as er
 from yolink_test_helpers import (
@@ -16,6 +17,7 @@ from yolink_test_helpers import (
     refresh_states,
 )
 
+from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.const import DOMAIN
@@ -198,6 +200,71 @@ def test_registered_battery_entity_is_not_resurrected_without_evidence() -> None
 
     assert not any(isinstance(entity, YoLocalBatterySensor) for entity in entities)
     assert coordinator.device_has_battery(device.device_id, {}) is False
+
+
+@pytest.mark.parametrize(
+    ("reply", "row_kept", "batteries"),
+    [
+        ({"online": True, "battery": 3, "valve": "close"}, True, 1),
+        ({"online": True, "valve": "close"}, False, 0),
+        (None, True, 0),
+    ],
+    ids=["read shows a battery", "read shows none", "read fails"],
+)
+def test_battery_row_waits_for_the_first_read_after_setup(
+    monkeypatch, reply: dict | None, row_kept: bool, batteries: int
+) -> None:
+    """A battery row with no saved record is kept until a read settles it.
+
+    Water meter controllers are read in the background after setup, so at setup
+    nothing shows yet whether this one reports a battery. Its row is retired
+    only once a successful read shows that it does not.
+    """
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id=make_device_id("battery-row-controller"),
+        device_type="WaterMeterController",
+        model="YS5009-UC",
+    )
+    coordinator._devices[device.device_id] = device
+    coordinator.hass.data = {DOMAIN: {"entry": coordinator}}
+    registry = er.async_get(coordinator.hass)
+    entity_id = "sensor.water_controller_battery"
+    registry.entities[entity_id] = SimpleNamespace(
+        entity_id=entity_id,
+        unique_id=f"{device.device_id}_battery",
+        platform=DOMAIN,
+        config_entry_id="entry",
+    )
+    added: list[object] = []
+    try:
+        asyncio.run(
+            async_setup_sensor_entry(coordinator.hass, ConfigEntry(), added.extend)
+        )
+        assert entity_id in registry.entities
+
+        if reply is None:
+
+            async def unreachable(_device: Device) -> dict[str, object]:
+                raise ApiError("000201", "Cannot connect to the device", "getState")
+
+            coordinator._client = SimpleNamespace(get_state=unreachable)
+            asyncio.run(refresh_states(coordinator))
+        else:
+            poll_authoritative_state(coordinator, device, reply)
+        coordinator.async_set_updated_data(coordinator._states.copy())
+
+        assert (entity_id in registry.entities) is row_kept
+        assert (
+            sum(isinstance(entity, YoLocalBatterySensor) for entity in added) == batteries
+        )
+    finally:
+        registry.entities.pop(entity_id, None)
 
 
 def test_battery_capability_survives_restart_from_payload_evidence() -> None:
@@ -534,11 +601,15 @@ def test_battery_entity_disappears_after_authoritative_read(monkeypatch) -> None
 
 
 def test_stale_battery_registry_row_is_deleted_at_setup(monkeypatch) -> None:
-    """A leftover battery row from an older release is deleted, not restored."""
+    """A leftover battery row from an older release is deleted, not restored.
+
+    That needs a read first: until one shows the outlet reports no battery, the
+    row may belong to a device that has one.
+    """
     coordinator = make_coordinator()
     device = make_device(device_type="Outlet", model="YS5704-UC")
     coordinator._devices[device.device_id] = device
-    coordinator._states[device.device_id] = {"online": True, "state": "open"}
+    poll_authoritative_state(coordinator, device, {"online": True, "state": "open"})
     coordinator.async_add_listener = lambda _cb: (lambda: None)
     monkeypatch.setattr(
         coordinator, "register_device_registry_listener", lambda _cb: (lambda: None)

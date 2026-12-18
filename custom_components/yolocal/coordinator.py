@@ -235,12 +235,15 @@ class _ReadTicket:
     so a reply without a report time can be told apart from an update that
     arrived while the request was in flight. ``sent_at`` is the monotonic time the request
     went out, which orders a LockV2 reply against MQTT updates field by field.
+    ``sequence`` orders the request against commands (``_CommandEvidence``):
+    only a read sent after a command can confirm it.
     """
 
     device_id: str
     generation: int
     version: int = 0
     sent_at: float = 0.0
+    sequence: int = 0
 
 
 class _StaleReadError(Exception):
@@ -257,16 +260,27 @@ class _PollResult:
     authoritative: bool
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _CommandEvidence:
-    """The fields device updates reported after a command was sent.
+    """What device updates reported after a command was sent.
 
-    Only payloads that were applied are merged in, so a command can be
-    confirmed from fresh values of its own fields and never from older cached
-    ones that an unrelated update (power only, say) left in place.
+    Only updates that were applied are merged in (see ``_note_reported``), so
+    a command can be confirmed from fresh values of its own fields and never
+    from older cached ones that an unrelated update (power only, say) left in
+    place. ``confirmed`` is set as soon as the merged fields show the
+    command's values: the device was seen in the requested state after the
+    command was sent, and a reply that arrives later with an older view does
+    not undo that. ``after`` is the command's place in the send order: a read
+    sent before it can still answer afterwards, with the state from before the
+    command, so only reads with a later ``_ReadTicket.sequence`` count.
+    Trackers compare by identity, so commands that overlap on one device each
+    keep their own.
     """
 
+    after: int
+    params: dict[str, Any]
     state: dict[str, Any] = field(default_factory=dict)
+    confirmed: bool = False
 
 
 def _attributes_match(state: dict[str, Any], requested: dict[str, Any]) -> bool:
@@ -401,6 +415,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._contacts: dict[str, dict[str, str]] = {}
         self._th_measurements: dict[str, dict[str, list[Any]]] = {}
         self._battery_device_ids: set[str] = set()
+        # Devices whose battery support a read in this session has shown,
+        # either way (see battery_support_settled).
+        self._battery_settled: set[str] = set()
         self._poll_backoff: dict[str, tuple[int, datetime]] = {}
         self._live_read_lock = asyncio.Lock()
         # Last accepted, non-empty live read per device. It can defer an offline
@@ -427,6 +444,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._command_evidence: dict[str, list[_CommandEvidence]] = {}
         self._device_generations: dict[str, int] = {}
         self._version_counter = itertools.count(1)
+        # Orders reads as they are sent against commands as they start.
+        self._send_order = itertools.count(1)
         self._live_lane: asyncio.Task[None] | Any | None = None
         self._contact_store: Store[dict[str, Any]] = Store(
             hass,
@@ -450,6 +469,15 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         return device_id in self._battery_device_ids
 
+    def battery_support_settled(self, device_id: str) -> bool:
+        """Return whether a read in this session showed if a device reports a battery.
+
+        Until then, a device without a saved battery record may still turn out
+        to have one: live reads run in the background after setup, and a read
+        can fail. A battery entity row is retired only once this is True.
+        """
+        return device_id in self._battery_settled
+
     def _device_label(self, device_id: str) -> tuple[str, str]:
         """Return a log-safe name and model for a device id."""
         device = self._devices.get(device_id)
@@ -466,6 +494,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         raw payload rather than merged cache state, which always keeps its earlier
         keys and would promote one stray field into permanent capability.
         """
+        self._battery_settled.add(device_id)
         if device_id in self._battery_device_ids:
             return
         self._battery_device_ids.add(device_id)
@@ -488,6 +517,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         empty success cannot strip a real battery device. The command read-back
         path never calls this at all.
         """
+        self._battery_settled.add(device_id)
         if device_id not in self._battery_device_ids:
             return
         self._battery_device_ids.discard(device_id)
@@ -830,7 +860,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
         self._note_answered_read(device_id, incoming_state)
         self._update_device_state(device_id, merged)
-        self._note_reported(device_id, accepted)
+        self._note_reported(device_id, accepted, read=(ticket, incoming_state))
         return True
 
     def _mqtt_contact_identity(self, event: DeviceEvent) -> str | None:
@@ -1221,7 +1251,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._note_answered_read(device_id, incoming_state)
         refreshed = self._apply_http_liveness(device_id, observed, current_state, merged)
         self._store_state(device_id, refreshed)
-        self._note_reported(device_id, incoming_state)
+        self._note_reported(device_id, incoming_state, read=(ticket, observed))
         if (
             incoming_state.get("online") is False
             and current_state.get("online", True)
@@ -1242,7 +1272,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Store a device state."""
         self._states[device_id] = state
 
-    def _note_reported(self, device_id: str, payload: dict[str, Any]) -> None:
+    def _note_reported(
+        self,
+        device_id: str,
+        payload: dict[str, Any],
+        *,
+        read: tuple[_ReadTicket, dict[str, Any]] | None = None,
+    ) -> None:
         """Record the device payload behind the state that was just stored.
 
         Every path that applies a device's reported state (MQTT reports,
@@ -1251,14 +1287,28 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         supersedes a reply without a report time still in flight; the
         coordinator's own changes (an offline mark, a placeholder) never do. A
         payload without a report time also marks an update that a timed reply
-        in flight can't be ordered against, and the fields feed any command
-        waiting for fresh evidence.
+        in flight can't be ordered against.
+
+        The update is also evidence for commands waiting on the device, if it
+        shows the device after the command was sent. An HTTP reply (``read``:
+        its ticket and everything it reported) counts only if its read was sent
+        after the command, and then with every field it reported, including any
+        a newer update keeps out of the cache. An MQTT report counts with the
+        fields applied. (MQTT getState echoes never get here: see
+        ``_on_device_event``.)
         """
         self._report_versions[device_id] = next(self._version_counter)
         if _parse_timestamp(payload.get("reportAt")) is None:
             self._untimed_versions[device_id] = self._report_versions.get(device_id, 0)
         for evidence in self._command_evidence.get(device_id, ()):
-            evidence.state = self._merge_state_payload(evidence.state, payload)
+            if read is None:
+                evidence.state = self._merge_state_payload(evidence.state, payload)
+            elif read[0].sequence > evidence.after:
+                evidence.state = self._merge_state_payload(evidence.state, read[1])
+            else:
+                continue
+            if self._state_matches_command(evidence.state, evidence.params):
+                evidence.confirmed = True
 
     async def _async_read_state(
         self,
@@ -1289,6 +1339,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             raise _StaleReadError(ticket.device_id)
         ticket.version = self._report_versions.get(ticket.device_id, 0)
         ticket.sent_at = monotonic()
+        ticket.sequence = next(self._send_order)
         return await self._async_get_state_with_retry(
             device, attempts=attempts, ticket=ticket
         )
@@ -1458,15 +1509,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Send a command, recovering one ambiguous transport failure.
 
         After a timeout the command may or may not have reached the device. It
-        is confirmed only by fresh evidence: an update applied after it was sent
-        (the follow-up read, or MQTT) that reports the command's own fields with
-        the requested values. Otherwise it is sent once more, but only to the
+        is confirmed only by fresh evidence that reports the command's own fields
+        with the requested values: a read sent after it (the check read, say) or
+        an MQTT report other than a getState echo (see ``_note_reported``).
+        Otherwise it is sent once more, but only to the
         device it was issued for: the generation is taken before the first
         setState, so a device that left or came back is never written again.
         """
         device_id = device.device_id
         generation = self._device_generations.get(device_id, 0)
-        evidence = _CommandEvidence()
+        evidence = _CommandEvidence(after=next(self._send_order), params=params)
         self._command_evidence.setdefault(device_id, []).append(evidence)
         try:
             try:
@@ -1493,7 +1545,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     )
                 if not self._device_is_current(device_id, generation):
                     raise err from None
-                if self._state_matches_command(evidence.state, params):
+                if evidence.confirmed:
                     return {}
 
                 try:
@@ -1503,11 +1555,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 except (TimeoutError, aiohttp.ClientConnectionError):
                     raise err from None
         finally:
-            pending = self._command_evidence.get(device_id, [])
-            if evidence in pending:
-                pending.remove(evidence)
-            if not pending:
-                self._command_evidence.pop(device_id, None)
+            if (pending := self._command_evidence.get(device_id)) is not None:
+                # By identity: another command's tracker may hold the same fields.
+                pending[:] = [other for other in pending if other is not evidence]
+                if not pending:
+                    del self._command_evidence[device_id]
 
     def _state_matches_command(
         self,
@@ -1801,8 +1853,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         finally:
             self._applying_events.pop(device_id, None)
         if not state_only:
-            # A read echo or rejected operation is no fresh evidence (above).
-            self._note_reported(device_id, normalized_event)
+            if not event.event.endswith(".getState"):
+                # A getState echo repeats the reply to a read, which may have
+                # been sent before a command, and often arrives just before the
+                # HTTP reply to the same read. Like a read, it supersedes no
+                # reply in flight and confirms no command (LockV2 echoes are
+                # state_only above).
+                self._note_reported(device_id, normalized_event)
             self._dispatch_device_event(device, event.event, event_data)
 
     def _order_lock_event(
@@ -2559,6 +2616,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._live_reads_failing.discard(device_id)
         self._report_versions.pop(device_id, None)
         self._untimed_versions.pop(device_id, None)
+        self._battery_settled.discard(device_id)
         # A command still recovering for the old device must not take the
         # replacement's updates as evidence (it stops on the generation anyway).
         self._command_evidence.pop(device_id, None)
