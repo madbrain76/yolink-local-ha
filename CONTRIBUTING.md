@@ -8,7 +8,8 @@ When the reviewer needs more context, add a separate **Details** section below t
 
 ## Scope Pull Requests Independently
 
-- Base each PR on current `main` and give it one purpose. Open separate PRs for features or bug fixes that can be reviewed and merged independently. Include the tests, captures, and documentation needed for that change in the same PR.
+- Base each PR on current `main` and keep it focused on one change. Include the tests, captures, and documentation needed for that change in the same PR.
+- Put unrelated bug fixes, refactors, and cleanups in separate PRs, even if you discover them while working in the same files. Include a prerequisite fix only if the main change cannot work correctly without it. Keep that fix as small as possible and explain in the PR's **Details** section what would fail without it.
 - When adding a device, leave code for existing devices unchanged where possible. If a shared change is needed, explain why and add regression coverage for the existing behavior it affects.
 - Note any refactoring worth doing later in the new-device PR's **Details** section. Authors are encouraged to submit that refactoring as a separate PR after the device support merges.
 - Avoid stacked PRs. If a dependency is unavoidable, name and link the prerequisite in the PR description. Explain why the new PR cannot stand on its own. Once the prerequisite lands, rebase on `main` so reviewers see only the remaining changes.
@@ -46,6 +47,14 @@ Inspect **every file**, including filenames and metadata, before staging, attach
 - Remove client credentials, authorization headers, access and refresh tokens, device tokens, PINs and other credential material, including encoded or base64 values. Replace private names, device and hub identifiers, network IDs, hostnames and addresses, and location data.
 - Use consistent aliases across related files, including device relationships and MQTT topics. Preserve the field names, types, and ordering needed to reproduce the behavior. If a test needs to distinguish two secrets, use two distinct synthetic values, consistent across files; a single redaction placeholder would make them look equal.
 - Review the staged diff as well as the files. If a real secret was pushed or posted, notify the maintainer and revoke or rotate it. Deleting it in a later commit does not remove it from history.
+
+## Avoid Speculative Fallbacks
+
+Don't substitute a default value, reuse another model's conversion, or switch to an alternate command just because the expected data is missing or unrecognized. Show the value as unknown or report the failure rather than guessing.
+
+Add a fallback only when sanitized captures from a real device using the YoLink Local Hub API show both what triggers it and why the alternate behavior is correct. Include a regression test that replays those captures. Synthetic tests can cover edge cases, but they don't establish how a hub or device behaves in the field.
+
+Keeping a previously verified value when a partial update omits it is not a speculative fallback, provided there is no evidence that the value changed or is no longer valid.
 
 ## Review Criteria
 
