@@ -26,6 +26,9 @@ from custom_components.yolocal.binary_sensor import (
 )
 from custom_components.yolocal.const import DOMAIN
 from custom_components.yolocal.entity import YoLocalEntity
+from custom_components.yolocal.number import (
+    async_setup_entry as async_setup_number_entry,
+)
 from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
     YoLocalWaterMeterReadingSensor,
@@ -719,7 +722,8 @@ def test_scan_without_the_model_keeps_the_known_ys5018(monkeypatch) -> None:
     entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
     device_id = make_device_id("flowsmart")
     identified = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
-    coordinator._devices[device_id] = identified
+    # A device list named the model.
+    coordinator._devices[device_id] = coordinator._keep_known_model(identified)
     coordinator._states[device_id] = coordinator._normalize_http_state(
         capture["response"]["data"], identified
     )
@@ -747,3 +751,123 @@ def test_scan_without_the_model_keeps_the_known_ys5018(monkeypatch) -> None:
     assert meter.native_value == pytest.approx(254509.6)
     assert len(added) == built
     assert removed == []
+
+
+def _start(coordinator, devices: list[Device]) -> None:
+    """Run coordinator setup against a hub that lists these devices."""
+
+    async def get_devices() -> list[Device]:
+        return list(devices)
+
+    async def connect_mqtt() -> None:
+        return None
+
+    coordinator._client = SimpleNamespace(get_devices=get_devices, host="127.0.0.1")
+    coordinator._connect_mqtt = connect_mqtt
+    asyncio.run(coordinator._async_setup())
+    for coro in coordinator.hass._scheduled_coroutines:
+        coro.close()
+    coordinator.hass._scheduled_coroutines.clear()
+
+
+def _meter_entity(coordinator, device_id: str, capture: dict):
+    """Set up the sensor platform with a cached capture; return the meter entity."""
+    coordinator.hass.data = {DOMAIN: {"entry": coordinator}}
+    coordinator._states[device_id] = coordinator._normalize_http_state(
+        capture["response"]["data"], coordinator.devices[device_id]
+    )
+    added: list = []
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    asyncio.run(async_setup_sensor_entry(coordinator.hass, entry, added.extend))
+    return next(entity for entity in added if entity.unique_id == f"{device_id}_meter")
+
+
+def test_restart_keeps_the_confirmed_ys5018_and_its_meter_reading(monkeypatch) -> None:
+    """The confirmed model survives a restart, so the same count reads the same.
+
+    Before the restart a device list names the YS5018-UC. The first list after
+    it leaves the model out, and a later scan names it again. The meter entity
+    shows the same raw count as 254,509.6 L each time: never the YS5009-UC
+    reading of 254.5096 L, whose jump back HA would count as new usage.
+    """
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    device_id = make_device_id("flowsmart-restart")
+    named = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
+    unnamed = make_device(device_id=device_id, device_type="WaterMeterController", model=None)
+    removed: list[str] = []
+
+    async def fake_remove(self) -> None:
+        removed.append(self.unique_id)
+
+    monkeypatch.setattr(YoLocalEntity, "async_remove_from_hass", fake_remove)
+
+    before = make_coordinator()
+    _start(before, [named])
+    assert _meter_entity(before, device_id, capture).native_value == (
+        pytest.approx(254509.6)
+    )
+
+    after = make_coordinator()
+    after._contact_store.data = before._contact_store.data
+    _start(after, [unnamed])
+    meter = _meter_entity(after, device_id, capture)
+    assert meter.native_value == pytest.approx(254509.6)
+    assert after.devices[device_id].model == "YS5018-UC"
+
+    async def get_devices() -> list[Device]:
+        return [named]
+
+    after._client = SimpleNamespace(get_devices=get_devices, host="127.0.0.1")
+    assert asyncio.run(after._async_refresh_devices()) is False
+    for coro in after.hass._scheduled_coroutines:
+        asyncio.run(coro)
+    assert meter.native_value == pytest.approx(254509.6)
+    assert removed == []
+
+
+def test_scan_naming_a_lock_model_keeps_its_setting_entities(monkeypatch) -> None:
+    """Only water meter controllers are rebuilt when a scan names their model.
+
+    A LockV2 listed without a model, whose cached state holds a partial report
+    without its settings (attributes: {}), keeps its Auto-lock delay and Sound
+    level once a scan names the model, as it did before model tracking.
+    """
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    device_id = make_device_id("front-door")
+    coordinator._devices[device_id] = make_device(
+        device_id=device_id, device_type="LockV2", model=None
+    )
+    coordinator._states[device_id] = {
+        "online": True,
+        "state": {"lock": "locked", "attributes": {"autoLock": 30, "soundLevel": 2}},
+    }
+    removed: list[str] = []
+
+    async def fake_remove(self) -> None:
+        removed.append(self.unique_id)
+
+    monkeypatch.setattr(YoLocalEntity, "async_remove_from_hass", fake_remove)
+    added: list = []
+    asyncio.run(async_setup_number_entry(hass, entry, added.extend))
+    assert len(added) == 2
+
+    coordinator._states[device_id] = {
+        "online": True,
+        "state": {"lock": "locked", "attributes": {}},
+    }
+
+    async def get_devices() -> list[Device]:
+        return [make_device(device_id=device_id, device_type="LockV2", model="YS7618-UC")]
+
+    coordinator._client = SimpleNamespace(get_devices=get_devices, host="127.0.0.1")
+    asyncio.run(coordinator._async_refresh_devices())
+    coordinator.async_set_updated_data(coordinator._states.copy())
+    for coro in hass._scheduled_coroutines:
+        asyncio.run(coro)
+
+    assert coordinator.devices[device_id].model == "YS7618-UC"
+    assert removed == []
+    assert len(added) == 2

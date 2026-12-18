@@ -274,6 +274,19 @@ def _keep_current_fields(
 
 # WaterMeterController attributes its readings are converted with.
 WATER_METER_CONVERSION_ATTRIBUTES = ("meterStepFactor", "meterUnit")
+# Device types whose readings and entities depend on the model: how a
+# WaterMeterController's meter converts, and whether it has a Daily usage count.
+MODEL_DEPENDENT_DEVICE_TYPES = frozenset({"WaterMeterController"})
+
+
+def depends_on_model(device: Device) -> bool:
+    """Return whether a device's readings and entities depend on its model.
+
+    Only for these devices is a confirmed model kept across device lists and
+    restarts, and a newly named one announced. Other device types follow the
+    device list as it comes.
+    """
+    return device.device_type in MODEL_DEPENDENT_DEVICE_TYPES
 
 
 def _keep_conversion_attributes(existing: Any, incoming: Any) -> dict[str, Any] | None:
@@ -361,6 +374,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._contacts: dict[str, dict[str, str]] = {}
         self._th_measurements: dict[str, dict[str, list[Any]]] = {}
         self._battery_device_ids: set[str] = set()
+        # Models a device list named for devices whose readings depend on the
+        # model (see depends_on_model), saved so a restart keeps them.
+        self._device_models: dict[str, str] = {}
         self._contact_store: Store[dict[str, Any]] = Store(
             hass,
             CONTACT_STORE_VERSION,
@@ -500,6 +516,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 device_id for device_id in battery_devices if isinstance(device_id, str)
             }
 
+        device_models = stored.get("device_models")
+        if isinstance(device_models, dict):
+            self._device_models = {
+                device_id: model
+                for device_id, model in device_models.items()
+                if isinstance(device_id, str) and isinstance(model, str) and model
+            }
+
     def _contact_store_data(self) -> dict[str, Any]:
         """Return the bounded contact ledger persisted for the next restart."""
         return {
@@ -507,6 +531,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             "contact_events": self._contact_events,
             "th_measurements": self._th_measurements,
             "battery_devices": sorted(self._battery_device_ids),
+            "device_models": self._device_models,
         }
 
     def _record_th_measurements(self, device_id: str, state: dict[str, Any]) -> None:
@@ -579,6 +604,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             len(self._contacts)
             + len(self._th_measurements)
             + len(self._battery_device_ids)
+            + len(self._device_models)
         )
         self._contacts = {
             device_id: record
@@ -595,10 +621,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             for device_id in self._battery_device_ids
             if device_id in device_ids
         }
+        self._device_models = {
+            device_id: model
+            for device_id, model in self._device_models.items()
+            if device_id in device_ids
+        }
         if (
             len(self._contacts)
             + len(self._th_measurements)
             + len(self._battery_device_ids)
+            + len(self._device_models)
         ) != before:
             self._schedule_contact_store_save()
 
@@ -874,7 +906,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Set up the coordinator: fetch devices and connect MQTT."""
         await self._async_load_contact_state()
         devices = await self._client.get_devices()
-        self._devices = {d.device_id: d for d in devices}
+        self._devices = {d.device_id: self._keep_known_model(d) for d in devices}
         self._prune_contact_state(set(self._devices))
         self._remove_stale_registry_devices(set(self._devices))
 
@@ -2017,7 +2049,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         remodeled_ids = sorted(
             device_id
             for device_id in set(new_devices) & existing_device_ids
-            if new_devices[device_id].model != self._devices[device_id].model
+            if depends_on_model(new_devices[device_id])
+            and new_devices[device_id].model != self._devices[device_id].model
         )
         if not (added_ids or removed_ids or remodeled_ids):
             self._devices = new_devices
@@ -2073,16 +2106,25 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         return True
 
     def _keep_known_model(self, device: Device) -> Device:
-        """Return a listed device, keeping its known model if the list left it out.
+        """Return a listed device with its confirmed model, saving a newly named one.
 
-        A device list without the model tells nothing new. Dropping a known
-        model would switch the meter conversion back and churn the device's
-        entities, so only a list that names a model changes it.
+        Only for devices whose readings depend on the model. A list that names
+        a model confirms it, and it is saved for the next restart. A list
+        without one tells nothing new: the model confirmed earlier, in this
+        session or before a restart, is kept, so the meter conversion never
+        switches back and the device's entities don't churn.
         """
-        known = self._devices.get(device.device_id)
-        if device.model is not None or known is None or known.model is None:
+        if not depends_on_model(device):
             return device
-        return replace(device, model=known.model, display_type=known.display_type)
+        if device.model is not None:
+            if self._device_models.get(device.device_id) != device.model:
+                self._device_models[device.device_id] = device.model
+                self._schedule_contact_store_save()
+            return device
+        known = self._device_models.get(device.device_id)
+        if known is None:
+            return device
+        return replace(device, model=known)
 
     def _mark_hub_api_available(self) -> None:
         """Clear coordinator update error after a successful hub API call."""

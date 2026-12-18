@@ -274,6 +274,16 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
         self._attr_unique_id = f"{device.device_id}_{suffix}"
 
     @property
+    def _model(self) -> str | None:
+        """Return the model the hub identifies now.
+
+        A later scan can name a model the first device list left out. The
+        entity is kept then (same unique ID), so its conversion follows the
+        coordinator's device rather than the one it was created with.
+        """
+        return self.coordinator.devices.get(self._device.device_id, self._device).model
+
+    @property
     def native_value(self) -> int | float | None:
         value = (
             self.state_value(self._parent, fallback=True)
@@ -286,7 +296,7 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
             elif not (
                 self._parent == "dailyUsage"
                 and self._key == "amount"
-                and sends_bare_daily_usage(self._device.model)
+                and sends_bare_daily_usage(self._model)
             ):
                 # Only a model that sends dailyUsage as a bare count (the
                 # YS5018-UC) has it read as the amount; others keep no value.
@@ -303,7 +313,7 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
         if not isinstance(factor, (int, float)) or isinstance(factor, bool):
             return None
         return water_meter_volume(
-            value, factor, self._device.model, attributes.get("meterUnit")
+            value, factor, self._model, attributes.get("meterUnit")
         )
 
 

@@ -17,7 +17,12 @@ from homeassistant.util import dt as dt_util
 
 from .api import ApiError, Device
 from .const import DOMAIN
-from .coordinator import STALE_REPORT_AGE, YoLocalCoordinator, device_contact_timestamp
+from .coordinator import (
+    STALE_REPORT_AGE,
+    YoLocalCoordinator,
+    depends_on_model,
+    device_contact_timestamp,
+)
 
 EntityBuilder = Callable[[YoLocalCoordinator, Device], Iterable[Entity]]
 EntityRefreshNeeded = Callable[[YoLocalCoordinator, Device, list[Entity]], bool]
@@ -41,9 +46,10 @@ async def async_setup_device_entities(
     """
     coordinator: YoLocalCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities_by_device_id: dict[str, list[Entity]] = {}
-    # The model each device's entities were built for. A later scan can
-    # identify a model the first device list left out, which changes the
-    # entities the device should have.
+    # The model each device's entities were built for. For a device whose
+    # entities depend on the model (depends_on_model), a later scan can name a
+    # model the first device list left out, which changes the entities it
+    # should have. Other devices keep the entities they were built with.
     built_models: dict[str, str | None] = {}
 
     async def _remove_entities(entities: list[Entity]) -> None:
@@ -62,7 +68,10 @@ async def async_setup_device_entities(
             existing = entities_by_device_id.get(device.device_id)
             if (
                 existing is not None
-                and built_models.get(device.device_id) == device.model
+                and not (
+                    depends_on_model(device)
+                    and built_models.get(device.device_id) != device.model
+                )
                 and (
                     refresh_needed is None
                     or not refresh_needed(coordinator, device, existing)
@@ -188,20 +197,8 @@ class YoLocalEntity(CoordinatorEntity[YoLocalCoordinator]):
     ) -> None:
         """Initialize the entity."""
         super().__init__(coordinator)
-        self._created_for = device
+        self._device = device
         self._attr_unique_id = device.device_id
-
-    @property
-    def _device(self) -> Device:
-        """Return the hub's current details for this entity's device.
-
-        A later scan can identify a device the first device list did not (its
-        model), so readings and model checks follow the newest details rather
-        than the ones the entity was created with.
-        """
-        return self.coordinator.devices.get(
-            self._created_for.device_id, self._created_for
-        )
 
     @property
     def device_info(self) -> DeviceInfo:
