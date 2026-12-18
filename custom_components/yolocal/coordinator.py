@@ -377,6 +377,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Models a device list named for devices whose readings depend on the
         # model (see depends_on_model), saved so a restart keeps them.
         self._device_models: dict[str, str] = {}
+        # Water meters already logged as having no model to convert with.
+        self._unnamed_models_logged: set[str] = set()
         self._contact_store: Store[dict[str, Any]] = Store(
             hass,
             CONTACT_STORE_VERSION,
@@ -2112,7 +2114,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         a model confirms it, and it is saved for the next restart. A list
         without one tells nothing new: the model confirmed earlier, in this
         session or before a restart, is kept, so the meter conversion never
-        switches back and the device's entities don't churn.
+        switches back and the device's entities don't churn. A device with no
+        model named or remembered is logged once, since its readings stay
+        unknown until one is.
         """
         if not depends_on_model(device):
             return device
@@ -2123,6 +2127,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return device
         known = self._device_models.get(device.device_id)
         if known is None:
+            if device.device_id not in self._unnamed_models_logged:
+                self._unnamed_models_logged.add(device.device_id)
+                _LOGGER.warning(
+                    "The hub did not name the model of %s; its meter and usage "
+                    "volumes stay unknown until it does",
+                    device.name,
+                )
             return device
         return replace(device, model=known)
 

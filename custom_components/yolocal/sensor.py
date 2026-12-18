@@ -57,7 +57,14 @@ def water_meter_volume(
     model: str | None,
     meter_unit: object = None,
 ) -> float | None:
-    """Convert a raw WaterMeterController count into liters."""
+    """Convert a raw WaterMeterController count into liters.
+
+    There is no reading until the hub names the model: the YS5018-UC and the
+    other models convert the same count about 1000x apart, and a guess that is
+    corrected later would show as usage in Home Assistant's statistics.
+    """
+    if model is None:
+        return None
     if is_steps_per_unit_model(model):
         liters = (
             METER_UNIT_LITERS.get(meter_unit)
@@ -68,8 +75,7 @@ def water_meter_volume(
             # Without a positive factor and a known unit there is no safe reading.
             return None
         return raw / factor * liters
-    # Every other model, or an unknown one, keeps the conversion this
-    # integration has always used.
+    # Every other model keeps the conversion this integration has always used.
     if factor <= 0:
         return None
     return raw * factor / METER_STEP_FACTOR_SCALE

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -204,7 +205,7 @@ def test_daily_usage_count_retirement_needs_an_identified_ys5018_and_the_sensor_
     [
         ("YS5009-UC", 2886895, 1117, 3, 32246.61715),
         ("YS5009-UC", 2886895, 1117, 0, 32246.61715),
-        (None, 2886895, 1117, 3, 32246.61715),
+        (None, 2886895, 1117, 3, None),
         ("YS5029-UC", 2886895, 1117, 3, 32246.61715),
         ("YS5009-UC", 2886895, 0, 3, None),
         ("YS5009-UC", 2886895, -10, 3, None),
@@ -224,8 +225,8 @@ def test_water_meter_volume_follows_model(
 ) -> None:
     """Only the YS5018-UC uses steps per meterUnit, normalized to liters.
 
-    Every other model, or an unknown one, keeps the scaled step factor and its
-    readings are unchanged.
+    Every other named model keeps the scaled step factor and its readings are
+    unchanged. Without a model there is no reading.
     """
     result = water_meter_volume(raw, factor, model, meter_unit)
     if expected is None:
@@ -614,7 +615,10 @@ def test_http_poll_with_partial_attributes_keeps_the_known_meter_unit() -> None:
 
 @pytest.mark.parametrize("model", ["YS5009-UC", None])
 def test_bare_daily_usage_count_is_read_only_on_the_ys5018(model: str | None) -> None:
-    """The YS5009-UC and unknown models keep main's behaviour: a bare count has no value."""
+    """A bare dailyUsage count has no value for the YS5009-UC or an unknown model, as on main.
+
+    The unknown model's meter has no reading either, unlike on main.
+    """
     capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
     payload = copy.deepcopy(capture["response"]["data"])
     payload["attributes"]["meterStepFactor"] = 1117
@@ -631,16 +635,16 @@ def test_bare_daily_usage_count_is_read_only_on_the_ys5018(model: str | None) ->
 
     assert readings[f"{device.device_id}_dailyUsage_amount"].native_value is None
     assert readings[f"{device.device_id}_dailyUsage_times"].native_value is None
-    # The meter itself still reads with the YS5009-UC conversion.
-    assert readings[f"{device.device_id}_meter"].native_value is not None
+    # The YS5009-UC meter itself still reads; an unknown model's has no reading.
+    assert (readings[f"{device.device_id}_meter"].native_value is None) == (model is None)
 
 
 def test_scan_that_identifies_a_ys5018_refreshes_its_readings_and_entities(monkeypatch) -> None:
     """A later device list naming the model converts readings and swaps entities in place.
 
-    The first list left the model out, so the device got the YS5009-UC
-    conversion and a Daily usage count. Once a scan names the YS5018-UC, the
-    same entity objects (same unique IDs, so the same entity IDs) convert as a
+    The first list left the model out, so the meter had no reading and the
+    device got a Daily usage count. Once a scan names the YS5018-UC, the same
+    entity objects (same unique IDs, so the same entity IDs) convert as a
     YS5018-UC and the Daily usage count it never reports goes, as it would
     after a reload. Its alarm entities stay the set every model gets.
     """
@@ -687,7 +691,7 @@ def test_scan_that_identifies_a_ys5018_refreshes_its_readings_and_entities(monke
             if isinstance(entity, YoLocalWaterMeterAlarmSensor) and entity.unique_id not in removed
         }
 
-    assert meter.native_value == pytest.approx(254.5096)  # raw x 10 / 100000
+    assert meter.native_value is None  # Not 254.5096 (the YS5009-UC conversion).
     assert daily.native_value is None
     assert f"{device_id}_dailyUsage_times" in by_unique_id
     assert alarms() == alarm_set
@@ -823,6 +827,45 @@ def test_restart_keeps_the_confirmed_ys5018_and_its_meter_reading(monkeypatch) -
         asyncio.run(coro)
     assert meter.native_value == pytest.approx(254509.6)
     assert removed == []
+
+
+def test_meter_without_a_known_model_reads_nothing_until_it_is_named(
+    monkeypatch, caplog
+) -> None:
+    """No model named yet, none remembered: no reading rather than a guessed one.
+
+    A new install (or one whose stored model was lost) gets a first device list
+    without the model. The meter has no reading until a scan names the
+    YS5018-UC, then reads 254,509.6 L. A YS5009-UC reading of 254.5096 L first
+    would have been recorded as a jump of about 254,000 L of usage.
+    """
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    device_id = make_device_id("flowsmart-new")
+    monkeypatch.setattr(YoLocalEntity, "async_remove_from_hass", _no_removal)
+    coordinator = make_coordinator()
+    with caplog.at_level(logging.WARNING, logger="custom_components.yolocal.coordinator"):
+        _start(
+            coordinator,
+            [make_device(device_id=device_id, device_type="WaterMeterController", model=None)],
+        )
+    meter = _meter_entity(coordinator, device_id, capture)
+    assert meter.native_value is None
+    assert "did not name the model" in caplog.text
+
+    async def get_devices() -> list[Device]:
+        return [
+            make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
+        ]
+
+    coordinator._client = SimpleNamespace(get_devices=get_devices, host="127.0.0.1")
+    assert asyncio.run(coordinator._async_refresh_devices()) is True
+    for coro in coordinator.hass._scheduled_coroutines:
+        asyncio.run(coro)
+    assert meter.native_value == pytest.approx(254509.6)
+
+
+async def _no_removal(_entity) -> None:
+    return None
 
 
 def test_scan_naming_a_lock_model_keeps_its_setting_entities(monkeypatch) -> None:
