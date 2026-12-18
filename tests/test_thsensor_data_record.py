@@ -238,7 +238,7 @@ def test_command_readback_cannot_replace_newer_samples(thsensor):
         device,
     )
 
-    state = coordinator._merge_command_http_state(device.device_id, cached)
+    state, _accepted = coordinator._accept_command_http_state(device.device_id, cached)
     coordinator._update_device_state(device.device_id, state)
 
     assert readings(coordinator, device) == (17.1, 49.2)

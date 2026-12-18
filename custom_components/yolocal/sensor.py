@@ -33,6 +33,11 @@ def _device_has_battery(coordinator: YoLocalCoordinator, device) -> bool:
     )
 
 
+def _battery_support_settled(coordinator: YoLocalCoordinator, device) -> bool:
+    """Retire a leftover battery row only once a read this session showed no battery."""
+    return coordinator.battery_support_settled(device.device_id)
+
+
 def _device_has_record_interval(coordinator: YoLocalCoordinator, device) -> bool:
     """Discover sampling support from the THSensor payload."""
     if device.device_type != "THSensor":
@@ -180,6 +185,7 @@ async def async_setup_entry(
         build_sensor_entities,
         refresh_needed=_sensor_discovery_needed,
         retirable_suffixes=("_battery",),
+        retire_ready=_battery_support_settled,
     )
 
 

@@ -21,6 +21,8 @@ from .coordinator import STALE_REPORT_AGE, YoLocalCoordinator, device_contact_ti
 
 EntityBuilder = Callable[[YoLocalCoordinator, Device], Iterable[Entity]]
 EntityRefreshNeeded = Callable[[YoLocalCoordinator, Device, list[Entity]], bool]
+# Whether what a device supports is settled enough to retire its leftover rows.
+EntityRetireReady = Callable[[YoLocalCoordinator, Device], bool]
 
 
 async def async_setup_device_entities(
@@ -30,8 +32,13 @@ async def async_setup_device_entities(
     build_entities: EntityBuilder,
     refresh_needed: EntityRefreshNeeded | None = None,
     retirable_suffixes: tuple[str, ...] = (),
+    retire_ready: EntityRetireReady | None = None,
 ) -> None:
-    """Set up entities that follow the YoLink dynamic device registry."""
+    """Set up entities that follow the YoLink dynamic device registry.
+
+    Leftover rows of a device that ``retire_ready`` rejects at setup are
+    retired on a later update, once it accepts the device.
+    """
     coordinator: YoLocalCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities_by_device_id: dict[str, list[Entity]] = {}
 
@@ -102,7 +109,33 @@ async def async_setup_device_entities(
         coordinator.register_device_registry_listener(handle_registry_change)
     )
     add_devices(coordinator.devices.values())
-    _retire_orphan_entities(hass, entry, coordinator, build_entities, retirable_suffixes)
+    waiting = _retire_orphan_entities(
+        hass,
+        entry,
+        coordinator,
+        build_entities,
+        retirable_suffixes,
+        coordinator.devices.values(),
+        retire_ready,
+    )
+    if waiting and retire_ready is not None:
+
+        def retire_settled_devices() -> None:
+            settled: list[Device] = []
+            for device_id in tuple(waiting):
+                device = coordinator.devices.get(device_id)
+                if device is None:
+                    # Removed: the registry cleanup for removals takes its rows.
+                    waiting.discard(device_id)
+                elif retire_ready(coordinator, device):
+                    waiting.discard(device_id)
+                    settled.append(device)
+            if settled:
+                _retire_orphan_entities(
+                    hass, entry, coordinator, build_entities, retirable_suffixes, settled
+                )
+
+        entry.async_on_unload(coordinator.async_add_listener(retire_settled_devices))
     if refresh_needed is not None:
         entry.async_on_unload(
             coordinator.async_add_listener(
@@ -117,23 +150,35 @@ def _retire_orphan_entities(
     coordinator: YoLocalCoordinator,
     build_entities: EntityBuilder,
     retirable_suffixes: tuple[str, ...],
-) -> None:
+    devices: Iterable[Device],
+    retire_ready: EntityRetireReady | None = None,
+) -> set[str]:
     """Delete registry rows for diagnostics the hub does not support.
 
     In-session pruning cannot reach an entity that was left over from an earlier
     release, because Home Assistant restores it without the platform ever
     creating it again. Only suffixes with durable payload backing belong here,
     so a value that is merely not cached yet is not mistaken for unsupported.
+    Devices ``retire_ready`` rejects keep their rows; their IDs are returned.
     """
     if not retirable_suffixes:
-        return
+        return set()
+    waiting: set[str] = set()
+    ready: list[Device] = []
+    for device in devices:
+        if retire_ready is not None and not retire_ready(coordinator, device):
+            waiting.add(device.device_id)
+        else:
+            ready.append(device)
+    if not ready:
+        return waiting
     registry = er.async_get(hass)
     if hasattr(er, "async_entries_for_config_entry"):
         rows = list(er.async_entries_for_config_entry(registry, entry.entry_id))
     else:
         rows = list(getattr(registry, "entities", {}).values())
     removed: list[str] = []
-    for device in coordinator.devices.values():
+    for device in ready:
         wanted = {entity.unique_id for entity in build_entities(coordinator, device)}
         for row in rows:
             unique_id = getattr(row, "unique_id", None)
@@ -146,6 +191,7 @@ def _retire_orphan_entities(
             registry.async_remove(row.entity_id)
             removed.append(row.entity_id)
     coordinator.async_clear_entity_statistics(removed)
+    return waiting
 
 
 class YoLocalEntity(CoordinatorEntity[YoLocalCoordinator]):

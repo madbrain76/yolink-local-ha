@@ -666,6 +666,96 @@ def test_http_read_started_before_an_mqtt_unlock_keeps_it() -> None:
 
 
 
+def test_lock_command_check_read_confirms_after_its_mqtt_echo(monkeypatch) -> None:
+    """The check read confirms a timed-out lock command even after its echo.
+
+    The hub publishes its answer to the check read on MQTT, and here that echo
+    arrives first. The echo is no proof on its own, and it makes the lock field
+    of the HTTP reply look superseded in the cache; the reply still shows the
+    lock locked after the command was sent, so the command is not sent again.
+    """
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+    coordinator, device, mqtt = lock_harness()
+    coordinator._states[device.device_id] = {
+        "online": True,
+        "state": {"lock": "unlocked", "door": "closed"},
+    }
+    writes: list[dict] = []
+
+    async def set_state(_device, params):
+        writes.append(params)
+        if len(writes) == 1:
+            raise TimeoutError
+        return {}
+
+    async def get_state(_device):
+        mqtt(payload=LOCKED_READ)
+        return {"online": True, "state": {"lock": "locked", "door": "closed"}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, set_state=set_state, switch_host=lambda: None
+    )
+
+    asyncio.run(
+        coordinator._async_send_command_with_transport_recovery(
+            device, {"state": {"lock": "locked"}}
+        )
+    )
+
+    assert lock_of(coordinator, device) == "locked"
+    assert writes == [{"state": {"lock": "locked"}}]
+
+
+def test_lock_command_confirmed_by_mqtt_stays_confirmed_after_an_older_read(
+    monkeypatch,
+) -> None:
+    """A later reply with an older view does not undo a confirmation.
+
+    The lock command times out. While its check read is in flight, the lock's
+    setState report says locked; the read, answered while the bolt was still
+    moving, then says unlocked. The lock was seen locked after the command was
+    sent, so it is not sent again.
+    """
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+    coordinator, device, mqtt = lock_harness()
+    coordinator._states[device.device_id] = {
+        "online": True,
+        "state": {"lock": "unlocked", "door": "closed"},
+    }
+    writes: list[dict] = []
+
+    async def set_state(_device, params):
+        writes.append(params)
+        if len(writes) == 1:
+            raise TimeoutError
+        return {}
+
+    async def get_state(_device):
+        mqtt("mqtt_0006.json")  # LockV2.setState: locked
+        return {"online": True, "state": {"lock": "unlocked", "door": "closed"}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, set_state=set_state, switch_host=lambda: None
+    )
+
+    asyncio.run(
+        coordinator._async_send_command_with_transport_recovery(
+            device, {"state": {"lock": "locked"}}
+        )
+    )
+
+    assert lock_of(coordinator, device) == "locked"
+    assert writes == [{"state": {"lock": "locked"}}]
+
+
 def test_settings_writes_to_one_lock_are_serialized(monkeypatch) -> None:
     """Write 30 with a slow confirmation, then 60: the second waits; the result is 60."""
     monkeypatch.setattr(coordinator_module, "SETTINGS_READBACK_DELAY", 0)
@@ -880,7 +970,7 @@ def test_lock_marked_offline_by_000201_comes_back_on_a_successful_poll() -> None
     }
     replies: list = [None]  # None: the hub answered 000201
 
-    async def get_state(_device):
+    async def get_state(_device, **_kwargs):
         return replies.pop(0)
 
     coordinator._async_get_state_with_retry = get_state
@@ -903,7 +993,7 @@ def test_recently_heard_lock_stays_available_through_a_000201_poll() -> None:
     coordinator, device, _mqtt = lock_harness()
     coordinator._states[device.device_id]["online"] = True
 
-    async def unreachable(_device):
+    async def unreachable(_device, **_kwargs):
         return None
 
     coordinator._async_get_state_with_retry = unreachable
@@ -1029,7 +1119,7 @@ def test_partial_mqtt_read_updates_activity_without_replaying_stale_door() -> No
 def test_lock_http_contact_survives_restart(monkeypatch) -> None:
     coordinator, device, _mqtt = lock_harness()
 
-    async def healthy(_device):
+    async def healthy(_device, **_kwargs):
         return {"state": {"lock": "locked"}, "battery": 4}
 
     coordinator._async_get_state_with_retry = healthy
@@ -1040,7 +1130,7 @@ def test_lock_http_contact_survives_restart(monkeypatch) -> None:
     async def load():
         return saved
 
-    async def unreachable(_device):
+    async def unreachable(_device, **_kwargs):
         return None
 
     monkeypatch.setattr(restarted._contact_store, "async_load", load)
@@ -1056,7 +1146,7 @@ def test_incomplete_lock_read_does_not_restore_availability(reply) -> None:
     coordinator, device, _mqtt = lock_harness()
     coordinator._states[device.device_id]["online"] = False
 
-    async def read(_device):
+    async def read(_device, **_kwargs):
         return reply
 
     coordinator._async_get_state_with_retry = read

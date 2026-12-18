@@ -7,7 +7,12 @@ import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-from yolink_test_helpers import make_coordinator, make_device, make_device_id
+from yolink_test_helpers import (
+    make_coordinator,
+    make_device,
+    make_device_id,
+    refresh_states,
+)
 
 from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
@@ -342,7 +347,7 @@ def test_async_update_data_stale_getstate_cannot_revive_offline_device() -> None
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert refreshed[device.device_id]["online"] is False
     assert refreshed[device.device_id]["state"]["power"] == 57
@@ -370,7 +375,7 @@ def test_async_update_data_old_snapshot_is_not_device_contact() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     state = coordinator.get_state(device.device_id)
     assert "lastSeenAt" not in state
@@ -399,7 +404,7 @@ def test_async_update_data_keeps_online_when_retry_succeeds() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert calls == 2
     assert refreshed[device.device_id].get("online", True) is True
@@ -422,7 +427,7 @@ def test_async_update_data_keeps_already_offline_device_offline() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert refreshed[device.device_id] is cached_state
 
@@ -442,7 +447,7 @@ def test_http_success_marks_unreachable_device_online() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
 
     assert refreshed[device.device_id]["online"] is True
     assert refreshed[device.device_id]["state"]["power"] == 58
