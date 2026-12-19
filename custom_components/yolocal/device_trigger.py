@@ -20,7 +20,7 @@ from .const import (
     DOMAIN,
     EVENT_BUTTON,
     SMART_REMOTER_BUTTONS_BY_MODEL,
-    SMART_REMOTER_DEFAULT_BUTTONS,
+    smart_remoter_button_count,
 )
 
 
@@ -33,7 +33,8 @@ def trigger_types_for(button_count: int) -> list[str]:
     ]
 
 
-TRIGGER_TYPES = trigger_types_for(SMART_REMOTER_DEFAULT_BUTTONS)
+# Every trigger type any remote can offer, so saved triggers always validate.
+TRIGGER_TYPES = trigger_types_for(max(SMART_REMOTER_BUTTONS_BY_MODEL.values()))
 
 TRIGGER_SCHEMA = DEVICE_TRIGGER_BASE_SCHEMA.extend(
     {vol.Required(CONF_TYPE): vol.In(TRIGGER_TYPES)}
@@ -55,9 +56,7 @@ def _button_count(hass: HomeAssistant, device_id: str) -> int | None:
         for yolink_id in yolink_ids:
             device = devices.get(yolink_id)
             if device is not None and device.device_type == "SmartRemoter":
-                return SMART_REMOTER_BUTTONS_BY_MODEL.get(
-                    device.model or "", SMART_REMOTER_DEFAULT_BUTTONS
-                )
+                return smart_remoter_button_count(device.model)
     return None
 
 

@@ -14,8 +14,7 @@ from .const import (
     BUTTON_PRESS_TYPES,
     EVENT_BUTTON,
     LOCK_V2_DEVICE_TYPE,
-    SMART_REMOTER_BUTTONS_BY_MODEL,
-    SMART_REMOTER_DEFAULT_BUTTONS,
+    smart_remoter_button_count,
 )
 from .coordinator import YoLocalCoordinator
 from .entity import YoLocalEntity, async_setup_device_entities
@@ -50,9 +49,7 @@ def build_event_entities(
 ) -> list[EventEntity]:
     """Build doorbell and activity events for locks, and remote buttons."""
     if device.device_type == "SmartRemoter":
-        button_count = SMART_REMOTER_BUTTONS_BY_MODEL.get(
-            device.model or "", SMART_REMOTER_DEFAULT_BUTTONS
-        )
+        button_count = smart_remoter_button_count(device.model)
         return [
             YoLocalButtonEvent(coordinator, device, button)
             for button in range(1, button_count + 1)

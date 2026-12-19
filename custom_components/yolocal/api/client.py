@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiohttp
@@ -186,9 +186,13 @@ class YoLinkClient:
         hub_ms = result.get("time") if isinstance(result, dict) else None
         if not isinstance(hub_ms, (int, float)) or isinstance(hub_ms, bool):
             return
-        self.hub_clock_offset = timedelta(
-            seconds=hub_ms / 1000 - (sent + received) / 2
-        )
+        # An unusable timestamp is ignored: it must never fail the request.
+        try:
+            hub_time = datetime.fromtimestamp(hub_ms / 1000, UTC)
+            local_time = datetime.fromtimestamp((sent + received) / 2, UTC)
+        except (OverflowError, OSError, ValueError):
+            return
+        self.hub_clock_offset = hub_time - local_time
 
 
 async def create_client(

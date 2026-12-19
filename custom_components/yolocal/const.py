@@ -12,17 +12,24 @@ EVENT_BUTTON = f"{DOMAIN}_event"
 
 # SmartRemoter press types, as named by the cloud integration's triggers.
 BUTTON_PRESS_TYPES = ("short_press", "long_press")
-# The Mini FlexFob has two buttons and the FlexFob four. A SmartRemoter whose
-# model is not listed is treated as having the FlexFob's four. Only YS3614-UC is
-# tested. The YS3604 and EC entries are provisional: the YS3604 count comes from
-# YoLink's documentation, and no EC variant has been seen.
-SMART_REMOTER_DEFAULT_BUTTONS = 4
+# Supported SmartRemoter models and their button counts, both tested
+# (captures/devices/SmartRemoter-1 and -2). The local hub reports no model, so
+# Device.from_api builds one from the appEui, always ending in -UC. Any other
+# model gets no buttons: its presses are ignored, as in the cloud integration.
 SMART_REMOTER_BUTTONS_BY_MODEL = {
-    "YS3604-UC": 4,
-    "YS3604-EC": 4,
-    "YS3614-UC": 2,
-    "YS3614-EC": 2,
+    "YS3604-UC": 4,  # FlexFob
+    "YS3614-UC": 2,  # Mini FlexFob
 }
+
+
+def smart_remoter_button_count(model: str | None) -> int:
+    """Return how many buttons a SmartRemoter model has, 0 if unsupported.
+
+    Press dispatch, device triggers and event entities all use this, so they
+    always agree on which buttons exist.
+    """
+    return SMART_REMOTER_BUTTONS_BY_MODEL.get(model or "", 0)
+
 
 # Configuration keys
 CONF_HUB_IP = "hub_ip"

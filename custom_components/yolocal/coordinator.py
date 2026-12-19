@@ -38,6 +38,7 @@ from .const import (
     EVENT_DATA_RECORD,
     LOCK_V2_DEVICE_TYPE,
     UPDATE_INTERVAL,
+    smart_remoter_button_count,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -67,8 +68,6 @@ BUTTON_EVENT_MAX_AGE = timedelta(seconds=60)
 # last press, which must never be mistaken for a new one.
 SMART_REMOTER_PRESS_EVENTS = frozenset({"SmartRemoter.StatusChange"})
 SMART_REMOTER_PRESS_TYPES = {"Press": "short_press", "LongPress": "long_press"}
-# The local API documents keyMask bits 0-7 as keys 0-7.
-SMART_REMOTER_MAX_KEYS = 8
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
 DEVICE_DISCOVERY_MIN_SPACING = timedelta(seconds=10)
 HUB_HEALTH_FAILURE_THRESHOLD = 2
@@ -210,13 +209,16 @@ def _diagnostic_online(value: Any) -> str:
     return "<missing>" if value is None else "<invalid>"
 
 
-def smart_remoter_trigger_types(event_data: dict[str, Any]) -> list[str]:
+def smart_remoter_trigger_types(
+    event_data: dict[str, Any], button_count: int
+) -> list[str]:
     """Translate a SmartRemoter event into cloud-integration trigger types.
 
     keyMask bit 0 is button 1, so ``{"keyMask": 2, "type": "Press"}`` becomes
     ``["button_2_short_press"]``. A mask with several bits set yields one
-    trigger type per button. Unknown press types and malformed payloads yield
-    nothing.
+    trigger type per button. Unknown press types, malformed payloads and a mask
+    naming a button beyond ``button_count`` yield nothing: a report naming a
+    button the remote doesn't have can't be trusted for its other bits either.
     """
     press = event_data.get("event")
     if not isinstance(press, dict):
@@ -231,11 +233,12 @@ def smart_remoter_trigger_types(event_data: dict[str, Any]) -> list[str]:
         or not isinstance(key_mask, int)
         or isinstance(key_mask, bool)
         or key_mask <= 0
+        or key_mask >= 1 << button_count
     ):
         return []
     return [
         f"button_{bit + 1}_{press_type}"
-        for bit in range(SMART_REMOTER_MAX_KEYS)
+        for bit in range(button_count)
         if key_mask & (1 << bit)
     ]
 
@@ -383,6 +386,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             f"{DOMAIN}.{config_entry_id}.contacts",
         )
         self._contact_store_enabled = False
+        # SmartRemoters of an unsupported model, already warned about once.
+        self._unsupported_remoters_logged: set[str] = set()
         self._logged_stale_offline_reports: dict[str, str] = {}
 
     @property
@@ -1384,11 +1389,6 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if device.device_type == "THSensor" and event.event == "THSensor.DataRecord":
             self._on_thsensor_data_record(event)
             return
-        if device.device_type == "SmartRemoter":
-            # A press also carries battery and firmware, so the state merge
-            # below still runs.
-            self._fire_smart_remoter_events(event)
-
         event_data = event.data if isinstance(event.data, dict) else {}
         normalized_event = self._normalize_mqtt_event(device, event_data)
         if device.device_type == "THSensor":
@@ -1448,6 +1448,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._update_device_state(device_id, merged)
         finally:
             self._applying_events.pop(device_id, None)
+        if device.device_type == "SmartRemoter":
+            # Fired after the state update: that marks the hub reachable again,
+            # so a button entity recovers its availability before the press
+            # reaches it, and HA's Event received trigger sees the press.
+            self._fire_smart_remoter_events(event)
         if not state_only:
             self._dispatch_device_event(device, event.event, event_data)
 
@@ -1581,7 +1586,21 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         if event.event not in SMART_REMOTER_PRESS_EVENTS:
             return
-        trigger_types = smart_remoter_trigger_types(event.data)
+        device = self._devices.get(event.device_id)
+        model = device.model if device else None
+        button_count = smart_remoter_button_count(model)
+        if button_count == 0:
+            if event.device_id not in self._unsupported_remoters_logged:
+                self._unsupported_remoters_logged.add(event.device_id)
+                _LOGGER.warning(
+                    "Ignoring button presses from SmartRemoter %s: model %s is not "
+                    "supported. Please report it at "
+                    "https://github.com/madbrain76/yolink-local-ha/issues",
+                    event.device_id,
+                    model,
+                )
+            return
+        trigger_types = smart_remoter_trigger_types(event.data, button_count)
         if not trigger_types:
             _LOGGER.debug(
                 "Ignoring SmartRemoter event without a known press for %s: %s",

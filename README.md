@@ -43,7 +43,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | Manipulator | Valve, Sensor | Open/closed control, battery | YS4909-UC
 | MotionSensor | Binary Sensor | Motion detected, battery | YS7804-UC
 | Outlet | Switch, Sensor | On/off state, power | YS6614-UC
-| SmartRemoter | Event, Device triggers, Sensor | Button short/long press, battery | YS3614-UC (YS3604-UC and EC variants provisional)
+| SmartRemoter | Event, Device triggers, Sensor | Button short/long press, battery | YS3614-UC, YS3604-UC
 | TempSensor | Sensor | Temperature, battery | YS8004-UC
 | THSensor | Sensor | Temperature, humidity, battery | YS8003-UC, YS8005-UC, YS8007-UC
 | TiltSensor | Binary Sensor | Open/closed state, battery | YS7706-UC
@@ -103,7 +103,7 @@ The THSensor `Continuous alert interval` diagnostic (previously named `Reporting
 
 As with the YoLink cloud integration, button presses are exposed as device triggers and as a bus event:
 
-- **Device triggers**: in the automation editor, choose Add trigger, then By type, then Device, then the remote, and a trigger such as `Button 1 short press` or `Button 2 long press`. The Mini FlexFob (YS3614) offers buttons 1-2, and other remotes offer buttons 1-4. On the Mini FlexFob, button 1 is the top button. Note that only the YS3614-UC has been tested. Support for the FlexFob (YS3604) and the EC variants is provisional, and the FlexFob's four-button count comes from YoLink's documentation.
+- **Device triggers**: in the automation editor, choose Add trigger, then By type, then Device, then the remote, and a trigger such as `Button 1 short press` or `Button 2 long press`. The Mini FlexFob (YS3614-UC) offers buttons 1-2, with button 1 on top. The FlexFob (YS3604-UC) offers buttons 1-4, numbered on the fob. Other SmartRemoter models get no button triggers or entities, and their presses are ignored with a warning in the log; please open an issue with the model string so it can be added.
 - **Bus event**: each press fires `yolocal_event` with `device_id` (the Home Assistant device id), `type` (for example `button_1_short_press`) and `yolink_device_id`. This mirrors the cloud integration's `yolink_event`.
 
 In addition, this integration adds Home Assistant event entities, which the cloud integration does not have:
@@ -114,6 +114,7 @@ A press is a command rather than a state, so:
 
 - Only `SmartRemoter.StatusChange` MQTT reports fire events. The remote also checks in about every four hours with a `SmartRemoter.Report` that repeats its last press, and `getState` always returns the last press. Neither fires an event.
 - A press that reaches Home Assistant more than 60 seconds after the hub stamped it is dropped and logged, instead of being acted on late. The hub's clock is measured against Home Assistant's from each hub reply, so a skew between the hub and HA clocks does not make a fresh press look late.
+- A report naming a button the remote's model doesn't have is dropped entirely.
 - A press whose MQTT report lacks the hub's `time` or `msgid` is dropped and logged, because without them neither its age nor a repeat of it can be recognized.
 - A press heard before Home Assistant has registered the remote's device does not fire. A copy of it arriving after registration still can.
 - A press delivered by both hub interfaces, or replayed after a reconnect or restart, fires only once, except in the case of a Home Assistant crash within about a second of the press.

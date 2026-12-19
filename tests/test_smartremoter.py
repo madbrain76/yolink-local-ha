@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +44,8 @@ DEVICE = Device(
     "SmartRemoter-1", "Shop Fob", "token", "SmartRemoter", "SmartRemoter", "YS3614-UC"
 )
 HA_DEVICE_ID = "ha-device-shop-fob"
+# A SmartRemoter model this integration does not list.
+UNSUPPORTED_MODEL = "YS3699-UC"
 PRESS_CAPTURES = {
     "mqtt_0001.json": "button_1_short_press",
     "mqtt_0002.json": "button_2_short_press",
@@ -408,12 +412,78 @@ def test_malformed_press_payload_is_ignored(monkeypatch, data) -> None:
     ],
 )
 def test_key_mask_decoding(press, expected) -> None:
-    assert smart_remoter_trigger_types({"event": press}) == expected
+    assert smart_remoter_trigger_types({"event": press}, 4) == expected
 
 
 def test_key_mask_decoding_ignores_missing_event() -> None:
-    assert smart_remoter_trigger_types({"battery": 4}) == []
-    assert smart_remoter_trigger_types({"event": "Press"}) == []
+    assert smart_remoter_trigger_types({"battery": 4}, 4) == []
+    assert smart_remoter_trigger_types({"event": "Press"}, 4) == []
+
+
+@pytest.mark.parametrize(
+    ("key_mask", "expected"),
+    [
+        (1, ["button_1_short_press"]),
+        (3, ["button_1_short_press", "button_2_short_press"]),
+        # A two-button remote has no button 3, so the whole report is dropped.
+        (4, []),
+        (5, []),
+        (1 << 7, []),
+    ],
+)
+def test_key_mask_decoding_respects_button_count(key_mask, expected) -> None:
+    press = {"event": {"keyMask": key_mask, "type": "Press"}}
+    assert smart_remoter_trigger_types(press, 2) == expected
+
+
+def press_with_mask(key_mask: int, bit: int = 0) -> dict:
+    """A captured short press with its keyMask (and msgid) replaced."""
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    payload["msgid"] = f"{payload['msgid']}{bit}"
+    payload["data"]["event"]["keyMask"] = key_mask
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("model", "key_mask", "expected"),
+    [
+        # Button 3 exists on the FlexFob but not on the Mini FlexFob.
+        ("YS3604-UC", 4, ["button_3_short_press"]),
+        ("YS3614-UC", 4, []),
+        # Buttons 1 and 3 together: the Mini FlexFob's report is rejected
+        # whole, rather than firing button 1 alone.
+        ("YS3604-UC", 5, ["button_1_short_press", "button_3_short_press"]),
+        ("YS3614-UC", 5, []),
+        ("YS3614-UC", 3, ["button_1_short_press", "button_2_short_press"]),
+        # No SmartRemoter has a fifth button.
+        ("YS3604-UC", 16, []),
+    ],
+)
+def test_mask_is_checked_against_the_model(monkeypatch, model, key_mask, expected) -> None:
+    coordinator = make_coordinator()
+    coordinator._devices[DEVICE.device_id] = dataclasses.replace(DEVICE, model=model)
+    deliver(coordinator, monkeypatch, press_with_mask(key_mask), timedelta(seconds=0.1))
+
+    assert fired_types(coordinator) == expected
+    # A rejected press is still a valid report for battery and firmware.
+    assert coordinator.get_state(DEVICE.device_id)["state"]["battery"] == 4
+
+
+def test_unsupported_model_ignores_presses_and_warns_once(monkeypatch, caplog) -> None:
+    remote = dataclasses.replace(DEVICE, model=UNSUPPORTED_MODEL)
+    coordinator = make_coordinator()
+    coordinator._devices[remote.device_id] = remote
+
+    assert event_platform.build_event_entities(coordinator, remote) == []
+    with caplog.at_level(logging.WARNING):
+        for bit in range(2):
+            press = press_with_mask(1 << bit, bit)
+            deliver(coordinator, monkeypatch, press, timedelta(seconds=bit + 0.1))
+
+    assert fired_types(coordinator) == []
+    assert coordinator.get_state(remote.device_id)["state"]["battery"] == 4
+    warnings = [r for r in caplog.records if UNSUPPORTED_MODEL in r.getMessage()]
+    assert len(warnings) == 1
 
 
 def trigger_hass(*devices: Device) -> SimpleNamespace:
@@ -439,13 +509,20 @@ def test_mini_flexfob_offers_two_buttons() -> None:
     ]
 
 
-def test_unknown_remote_model_offers_four_buttons() -> None:
-    remote = Device(DEVICE.device_id, "Fob", "token", "SmartRemoter", "SmartRemoter", None)
+def test_flexfob_offers_four_buttons() -> None:
+    remote = dataclasses.replace(DEVICE, model="YS3604-UC")
 
     types = [t["type"] for t in get_triggers(trigger_hass(remote))]
 
     assert types == device_trigger.TRIGGER_TYPES
     assert len(types) == 8
+
+
+@pytest.mark.parametrize("model", [UNSUPPORTED_MODEL, None])
+def test_unsupported_remote_model_offers_no_triggers(model) -> None:
+    remote = dataclasses.replace(DEVICE, model=model)
+
+    assert get_triggers(trigger_hass(remote)) == []
 
 
 def test_other_devices_offer_no_triggers() -> None:
@@ -454,6 +531,74 @@ def test_other_devices_offer_no_triggers() -> None:
     assert get_triggers(trigger_hass(sensor)) == []
     assert get_triggers(trigger_hass(DEVICE), "not-a-device") == []
     assert get_triggers(SimpleNamespace(data={})) == []
+
+
+def test_first_press_after_outage_reaches_both_paths(monkeypatch) -> None:
+    """The entity is available again before the press reaches either path.
+
+    HA's Event received trigger ignores a change straight from unavailable, so
+    the press must come after the entity has recovered.
+    """
+    coordinator = make_coordinator()
+    button_1, _ = button_entities(coordinator)
+    log: list[tuple] = []
+    button_1.async_write_ha_state = lambda: log.append(
+        ("entity", button_1.available, button_1.last_event_type)
+    )
+    coordinator.async_add_listener(button_1._handle_coordinator_update)
+
+    event_trigger.attached.clear()
+    config = {
+        "platform": "device",
+        "domain": DOMAIN,
+        "device_id": HA_DEVICE_ID,
+        "type": "button_1_short_press",
+    }
+    asyncio.run(device_trigger.async_attach_trigger(SimpleNamespace(), config, object(), {}))
+    trigger_data = event_trigger.attached[0]["config"]["event_data"]
+
+    def bus_fire(event_type, data) -> None:
+        if event_type != EVENT_BUTTON:
+            return
+        if all(data.get(key) == value for key, value in trigger_data.items()):
+            log.append(("trigger", data["type"]))
+        button_1._handle_press(SimpleNamespace(data=data))
+
+    coordinator.hass.bus.async_fire = bus_fire
+    coordinator.last_update_success = False  # the hub was unreachable
+    replay(coordinator, monkeypatch, "mqtt_0001.json")
+
+    assert log == [
+        ("entity", True, None),  # available again, no press yet
+        ("trigger", "button_1_short_press"),
+        ("entity", True, "short_press"),
+    ]
+
+
+@pytest.mark.parametrize("model", ["YS3614-UC", "YS3604-UC", UNSUPPORTED_MODEL, None])
+def test_dispatch_triggers_and_entities_agree_on_buttons(monkeypatch, model) -> None:
+    """Every path uses the model's button count, including for a bit beyond it."""
+    device = dataclasses.replace(DEVICE, model=model)
+    coordinator = make_coordinator()
+    coordinator._devices[device.device_id] = device
+
+    entity_buttons = {
+        entity._button for entity in event_platform.build_event_entities(coordinator, device)
+    }
+    trigger_buttons = {
+        int(trigger["type"].split("_")[1])
+        for trigger in get_triggers(trigger_hass(device))
+    }
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    for bit in range(8):
+        press = copy.deepcopy(payload)
+        press["msgid"] = f"{payload['msgid']}{bit}"
+        press["data"]["event"]["keyMask"] = 1 << bit
+        deliver(coordinator, monkeypatch, press, timedelta(seconds=0.1))
+    fired_buttons = {int(kind.split("_")[1]) for kind in fired_types(coordinator)}
+
+    assert fired_buttons == trigger_buttons == entity_buttons
+    assert entity_buttons == set(range(1, len(entity_buttons) + 1))
 
 
 def test_attach_trigger_listens_for_matching_button_event() -> None:
@@ -527,7 +672,7 @@ def test_event_entities_follow_model_and_type() -> None:
     unknown = Device(DEVICE.device_id, "Fob", "token", "SmartRemoter", "SmartRemoter", None)
     sensor = Device("Leak-1", "Leak", "token", "LeakSensor", "LeakSensor", "YS7903-UC")
 
-    assert len(event_platform.build_event_entities(coordinator, unknown)) == 4
+    assert event_platform.build_event_entities(coordinator, unknown) == []
     assert event_platform.build_event_entities(coordinator, sensor) == []
 
 
@@ -553,6 +698,45 @@ def test_every_captured_press_reaches_an_entity_once(monkeypatch) -> None:
 
     assert [e.async_write_ha_state.call_count for e in entities] == [2, 2]
     assert [e.last_event_type for e in entities] == ["long_press", "long_press"]
+
+
+FLEXFOB = Device(
+    "SmartRemoter-2", "FlexFob", "token", "SmartRemoter", "SmartRemoter", "YS3604-UC"
+)
+FLEXFOB_CAPTURES = REPO / "captures/devices/SmartRemoter-2"
+FLEXFOB_PRESSES = {
+    "mqtt_0001.json": "button_1_short_press",
+    "mqtt_0002.json": "button_2_short_press",
+    "mqtt_0003.json": "button_3_short_press",
+    "mqtt_0004.json": "button_4_short_press",
+    "mqtt_0005.json": "button_1_long_press",
+    "mqtt_0006.json": "button_2_long_press",
+    "mqtt_0007.json": "button_3_long_press",
+    "mqtt_0008.json": "button_4_long_press",
+}
+
+
+def test_flexfob_captures_fire_all_four_buttons(monkeypatch, registered_fob) -> None:
+    """YS3604-UC captures: buttons 3 and 4 report keyMask 4 and 8."""
+    identifiers = frozenset({(DOMAIN, FLEXFOB.device_id)})
+    monkeypatch.setitem(
+        registered_fob.devices,
+        identifiers,
+        SimpleNamespace(id="ha-device-flexfob", identifiers=set(identifiers)),
+    )
+    coordinator = make_coordinator()
+    coordinator._devices[FLEXFOB.device_id] = FLEXFOB
+    entities = button_entities(coordinator, FLEXFOB)
+
+    for name in FLEXFOB_PRESSES:
+        capture = json.loads((FLEXFOB_CAPTURES / name).read_text())
+        set_now(monkeypatch, datetime.fromisoformat(capture["captured_at"]))
+        coordinator._on_device_event(DeviceEvent.from_payload(capture["mqtt_payload"]))
+    deliver_fired_events(coordinator, entities)
+
+    assert fired_types(coordinator) == list(FLEXFOB_PRESSES.values())
+    assert [e.async_write_ha_state.call_count for e in entities] == [2, 2, 2, 2]
+    assert [e.last_event_type for e in entities] == ["long_press"] * 4
 
 
 @pytest.mark.parametrize(

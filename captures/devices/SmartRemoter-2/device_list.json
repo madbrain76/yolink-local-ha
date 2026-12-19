@@ -1,0 +1,14 @@
+{
+  "code": "000000",
+  "devices": [
+    {
+      "appEui": "REDACTED",
+      "deviceId": "SmartRemoter-2",
+      "name": "SmartRemoter-2",
+      "token": "REDACTED",
+      "type": "SmartRemoter"
+    }
+  ],
+  "method": "Home.getDeviceList",
+  "note": "Home.getDeviceList reply, reduced to the SmartRemoter entry; the reply carries no model field (tests/list_yolink_devices.py derives YS3604-UC from appEui); token and appEui redacted"
+}
