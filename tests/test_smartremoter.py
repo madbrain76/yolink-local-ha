@@ -26,12 +26,16 @@ from unittest.mock import Mock
 import pytest
 from homeassistant.components.homeassistant.triggers import event as event_trigger
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.yolocal import device_trigger
 from custom_components.yolocal import event as event_platform
 from custom_components.yolocal.api import Device, DeviceEvent
-from custom_components.yolocal.api.client import YoLinkClient
-from custom_components.yolocal.const import DOMAIN, EVENT_BUTTON
+from custom_components.yolocal.const import (
+    DOMAIN,
+    EVENT_BUTTON,
+    smart_remoter_button_unique_id,
+)
 from custom_components.yolocal.coordinator import (
     YoLocalCoordinator,
     smart_remoter_trigger_types,
@@ -71,11 +75,11 @@ def registered_fob():
 
 
 def make_coordinator(
-    stored: dict | None = None, hub_clock_offset: timedelta | None = None
+    stored: dict | None = None, listening: bool = True
 ) -> YoLocalCoordinator:
     coordinator = YoLocalCoordinator(
         hass=SimpleNamespace(bus=SimpleNamespace(async_fire=Mock()), data={}),
-        client=SimpleNamespace(host="127.0.0.1", hub_clock_offset=hub_clock_offset),
+        client=SimpleNamespace(host="127.0.0.1"),
         token_manager=SimpleNamespace(client_id="test"),
         session=SimpleNamespace(),
         config_entry_id="entry",
@@ -84,6 +88,13 @@ def make_coordinator(
     coordinator._contact_store.data = stored
     asyncio.run(coordinator._async_load_contact_state())
     coordinator._devices[DEVICE.device_id] = DEVICE
+    if listening:
+        # As if the event platform had set up the remotes' button entities.
+        for device_id in (DEVICE.device_id, "SmartRemoter-2"):
+            for button in range(1, 5):
+                coordinator.async_set_button_listening(
+                    smart_remoter_button_unique_id(device_id, button), True
+                )
     return coordinator
 
 
@@ -184,21 +195,20 @@ def test_press_replayed_after_restart_does_not_fire(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("delay", "expected"),
     [
-        (timedelta(seconds=59), ["button_2_long_press"]),
-        (timedelta(seconds=61), []),
-        (timedelta(minutes=20), []),
-        # The hub clock running ahead of Home Assistant's is not lateness.
+        (timedelta(seconds=0.1), ["button_2_long_press"]),
+        (timedelta(minutes=20), ["button_2_long_press"]),
+        # A hub clock ahead of Home Assistant's is not lateness.
         (timedelta(seconds=-30), ["button_2_long_press"]),
+        # Like any other report, a packet over 30 minutes old is dropped.
+        (timedelta(minutes=31), []),
     ],
 )
-def test_late_presses_are_dropped(monkeypatch, delay, expected) -> None:
+def test_presses_use_the_usual_delivery_delay_check(monkeypatch, delay, expected) -> None:
     coordinator = make_coordinator()
     payload = load("mqtt_0004.json")["mqtt_payload"]
     deliver(coordinator, monkeypatch, payload, delay)
 
     assert fired_types(coordinator) == expected
-    # A dropped press is still contact from the device.
-    assert coordinator.get_state(DEVICE.device_id)["state"]["battery"] == 4
 
 
 def test_polled_state_never_fires_a_press(monkeypatch) -> None:
@@ -277,44 +287,91 @@ def test_press_before_registration_is_not_claimed(monkeypatch, registered_fob) -
     assert fired_types(coordinator) == ["button_1_short_press"]
 
 
-def test_client_measures_hub_clock_offset() -> None:
-    client = YoLinkClient("127.0.0.1", SimpleNamespace(), SimpleNamespace())
-    assert client.hub_clock_offset is None
-
-    # The hub stamped its reply 300 s ahead of the midpoint of our round trip.
-    client._record_hub_clock({"time": 1_000_000_000_000}, 999_999_699.0, 999_999_701.0)
-    assert client.hub_clock_offset == timedelta(seconds=300)
-
-    # Replies without a usable time leave the last measurement alone.
-    for result in ({}, {"time": "soon"}, {"time": True}, ["time"]):
-        client._record_hub_clock(result, 0.0, 0.0)
-    assert client.hub_clock_offset == timedelta(seconds=300)
-
-
 @pytest.mark.parametrize(
-    ("hub_behind", "delay", "expected"),
-    [
-        # Hub clock 5 minutes slow: a press heard at once is fresh...
-        (timedelta(minutes=5), timedelta(seconds=0.1), ["button_2_long_press"]),
-        # ...and a press really 90 s late is still late.
-        (timedelta(minutes=5), timedelta(seconds=90), []),
-        # Hub clock 5 minutes fast, the same two cases.
-        (timedelta(minutes=-5), timedelta(seconds=0.1), ["button_2_long_press"]),
-        (timedelta(minutes=-5), timedelta(seconds=90), []),
-    ],
+    "bad_time",
+    [10**30, -(10**30), 10**400, float("inf"), float("nan"), "soon", [1]],
 )
-def test_press_age_allows_for_hub_clock_skew(
-    monkeypatch, hub_behind, delay, expected
-) -> None:
-    # The client measured the hub clock as running ``hub_behind`` slow.
-    coordinator = make_coordinator(hub_clock_offset=-hub_behind)
-    payload = load("mqtt_0004.json")["mqtt_payload"]
-    # The press happened at hub_time on the hub's clock, which is
-    # hub_time + hub_behind on Home Assistant's, and arrives ``delay`` later.
-    set_now(monkeypatch, hub_time(payload) + hub_behind + delay)
+def test_malformed_press_time_never_raises(monkeypatch, bad_time) -> None:
+    coordinator = make_coordinator()
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    set_now(monkeypatch, hub_time(payload))
+    payload["time"] = bad_time
     coordinator._on_device_event(DeviceEvent.from_payload(payload))
 
-    assert fired_types(coordinator) == expected
+    assert fired_types(coordinator) == []
+    assert coordinator.get_state(DEVICE.device_id)["state"]["battery"] == 4
+
+
+def test_press_before_buttons_listen_is_not_claimed(monkeypatch) -> None:
+    """After a restart the device is registered before its buttons subscribe.
+
+    Regression: a press in that window was claimed and fired to nobody, and
+    its copy, arriving once the buttons were listening, was then discarded.
+    """
+    coordinator = make_coordinator(listening=False)
+    coordinator.hass.bus.async_listen = Mock(return_value=Mock())
+    button_1, button_2 = entities = button_entities(coordinator)
+    for entity in entities:
+        entity.hass = coordinator.hass
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.1))
+    asyncio.run(button_1.async_added_to_hass())
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.2))
+    # Every enabled button must be listening, not just one of them.
+    assert fired_types(coordinator) == []
+
+    asyncio.run(button_2.async_added_to_hass())
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.3))
+    deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.4))
+    deliver_fired_events(coordinator, entities)
+
+    # Fired once, never replayed, and received by the entity.
+    assert fired_types(coordinator) == ["button_1_short_press"]
+    assert [e.last_event_type for e in entities] == ["short_press", None]
+
+    # Unloading the entities (reload, shutdown) makes the remote not ready.
+    for callback in button_2._on_remove:
+        callback()
+    later = copy.deepcopy(payload)
+    later["msgid"] = f"{payload['msgid']}1"
+    deliver(coordinator, monkeypatch, later, timedelta(seconds=0.1))
+    assert fired_types(coordinator) == ["button_1_short_press"]
+
+
+def test_disabled_button_entity_does_not_block_presses(monkeypatch) -> None:
+    """A user may disable button entities and use device triggers only."""
+    registry = er.async_get(None)
+    unique_id = smart_remoter_button_unique_id(DEVICE.device_id, 2)
+    monkeypatch.setitem(
+        registry.entities,
+        "event.shop_fob_button_2",
+        SimpleNamespace(platform=DOMAIN, unique_id=unique_id, disabled=True),
+    )
+    coordinator = make_coordinator(listening=False)
+    coordinator.async_set_button_listening(
+        smart_remoter_button_unique_id(DEVICE.device_id, 1), True
+    )
+    replay(coordinator, monkeypatch, "mqtt_0004.json")
+
+    assert fired_types(coordinator) == ["button_2_long_press"]
+
+
+def test_enabled_but_unloaded_button_entity_blocks_presses(monkeypatch) -> None:
+    registry = er.async_get(None)
+    unique_id = smart_remoter_button_unique_id(DEVICE.device_id, 2)
+    monkeypatch.setitem(
+        registry.entities,
+        "event.shop_fob_button_2",
+        SimpleNamespace(platform=DOMAIN, unique_id=unique_id, disabled=False),
+    )
+    coordinator = make_coordinator(listening=False)
+    coordinator.async_set_button_listening(
+        smart_remoter_button_unique_id(DEVICE.device_id, 1), True
+    )
+    replay(coordinator, monkeypatch, "mqtt_0004.json")
+
+    assert fired_types(coordinator) == []
 
 
 @pytest.mark.parametrize("missing", [("time", "msgid"), ("time",), ("msgid",)])
@@ -338,7 +395,7 @@ def test_crash_before_claim_is_saved_can_replay_a_recent_press(monkeypatch) -> N
 
     If it crashes before that write, a resend of the press after restart is not
     recognised. The README qualifies its once-only guarantee for this window;
-    the 60 s bound still stops any resend that arrives later than that.
+    the 30-minute delivery check still stops any resend later than that.
     """
     first = make_coordinator()
     first._contact_store.async_delay_save = lambda *_args: None  # never written
@@ -348,7 +405,7 @@ def test_crash_before_claim_is_saved_can_replay_a_recent_press(monkeypatch) -> N
 
     for delay, expected in (
         (timedelta(seconds=30), ["button_1_short_press"]),
-        (timedelta(seconds=90), []),
+        (timedelta(minutes=31), []),
     ):
         restarted = make_coordinator(first._contact_store.data)
         deliver(restarted, monkeypatch, payload, delay)

@@ -113,10 +113,10 @@ In addition, this integration adds Home Assistant event entities, which the clou
 A press is a command rather than a state, so:
 
 - Only `SmartRemoter.StatusChange` MQTT reports fire events. The remote also checks in about every four hours with a `SmartRemoter.Report` that repeats its last press, and `getState` always returns the last press. Neither fires an event.
-- A press that reaches Home Assistant more than 60 seconds after the hub stamped it is dropped and logged, instead of being acted on late. The hub's clock is measured against Home Assistant's from each hub reply, so a skew between the hub and HA clocks does not make a fresh press look late.
+- Like any other MQTT report, a press that the hub stamped more than 30 minutes before Home Assistant receives it is dropped. As with the cloud integration, presses have no tighter age limit.
 - A report naming a button the remote's model doesn't have is dropped entirely.
 - A press whose MQTT report lacks the hub's `time` or `msgid` is dropped and logged, because without them neither its age nor a repeat of it can be recognized.
-- A press heard before Home Assistant has registered the remote's device does not fire. A copy of it arriving after registration still can.
+- A press heard before the remote's button entities are listening, for example during startup or a reload, does not fire. A copy of it arriving once they are listening still can. Button entities you have disabled are not waited for, so device triggers keep working without them.
 - A press delivered by both hub interfaces, or replayed after a reconnect or restart, fires only once, except in the case of a Home Assistant crash within about a second of the press.
 
 ## Prerequisites
@@ -310,6 +310,8 @@ Wait for a SmartRemoter button press:
 ```bash
 ./tests/wait_for_button.sh --timeout 120
 ```
+
+This script uses the integration's own model table and press decoder, so it reports `PRESS DETECTED` only for a press the integration would fire. Other reports, and presses the integration rejects, are printed without ending the wait.
 
 Capture payloads for configured devices:
 

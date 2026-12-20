@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiohttp
@@ -47,9 +45,6 @@ class YoLinkClient:
         self._port = port
         self._token_manager = token_manager
         self._session = session
-        # Hub clock minus local clock, from the ``time`` field of the latest
-        # reply. None until the hub has answered once.
-        self.hub_clock_offset: timedelta | None = None
 
     @property
     def host(self) -> str:
@@ -142,7 +137,6 @@ class YoLinkClient:
             }
 
             # Redirects can replay a non-idempotent device command.
-            sent = time.time()
             try:
                 async with self._session.post(
                     url,
@@ -158,7 +152,6 @@ class YoLinkClient:
                         )
                     resp.raise_for_status()
                     result = await resp.json()
-                    self._record_hub_clock(result, sent, time.time())
             except (TimeoutError, aiohttp.ClientConnectionError):
                 if attempt >= attempts:
                     raise
@@ -176,23 +169,6 @@ class YoLinkClient:
             return result.get("data", {})
 
         raise RuntimeError("unreachable request retry state")
-
-    def _record_hub_clock(self, result: Any, sent: float, received: float) -> None:
-        """Measure the hub clock against ours from a reply's ``time`` (ms).
-
-        The hub stamps its reply between ``sent`` and ``received``, so taking
-        the midpoint is accurate to half the round trip.
-        """
-        hub_ms = result.get("time") if isinstance(result, dict) else None
-        if not isinstance(hub_ms, (int, float)) or isinstance(hub_ms, bool):
-            return
-        # An unusable timestamp is ignored: it must never fail the request.
-        try:
-            hub_time = datetime.fromtimestamp(hub_ms / 1000, UTC)
-            local_time = datetime.fromtimestamp((sent + received) / 2, UTC)
-        except (OverflowError, OSError, ValueError):
-            return
-        self.hub_clock_offset = hub_time - local_time
 
 
 async def create_client(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from homeassistant.components.event import EventDeviceClass, EventEntity
@@ -15,6 +16,7 @@ from .const import (
     EVENT_BUTTON,
     LOCK_V2_DEVICE_TYPE,
     smart_remoter_button_count,
+    smart_remoter_button_unique_id,
 )
 from .coordinator import YoLocalCoordinator
 from .entity import YoLocalEntity, async_setup_device_entities
@@ -298,14 +300,20 @@ class YoLocalButtonEvent(YoLocalEntity, EventEntity):
         self._button = button
         self._trigger_prefix = f"button_{button}_"
         self._attr_event_types = list(BUTTON_PRESS_TYPES)
-        self._attr_unique_id = f"{device.device_id}_button_{button}"
+        self._attr_unique_id = smart_remoter_button_unique_id(device.device_id, button)
         self._attr_name = f"Button {button}"
 
     async def async_added_to_hass(self) -> None:
-        """Listen for this button's presses."""
+        """Listen for this button's presses, then tell the coordinator."""
         await super().async_added_to_hass()
         self.async_on_remove(
             self.hass.bus.async_listen(EVENT_BUTTON, self._handle_press)
+        )
+        # Until every enabled button is listening, the coordinator leaves
+        # presses unclaimed so that a later copy can still be delivered.
+        self.coordinator.async_set_button_listening(self.unique_id, True)
+        self.async_on_remove(
+            partial(self.coordinator.async_set_button_listening, self.unique_id, False)
         )
 
     @callback

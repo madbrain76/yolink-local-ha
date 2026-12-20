@@ -109,44 +109,6 @@ def test_get_devices_retries_transient_server_disconnect() -> None:
     assert devices[0].device_id == make_device_id("door-api")
 
 
-def _device_list_reply(hub_time: object) -> FakeApiResponse:
-    return FakeApiResponse(
-        {
-            "code": "000000",
-            "time": hub_time,
-            "data": {
-                "devices": [
-                    {
-                        "deviceId": make_device_id("door-api"),
-                        "name": "Door",
-                        "token": "device-token",
-                        "type": "DoorSensor",
-                        "appEui": make_app_eui("7704"),
-                    }
-                ]
-            },
-        }
-    )
-
-
-@pytest.mark.parametrize("bad_time", [10**30, -(10**30), float("inf"), float("nan")])
-def test_unusable_hub_clock_sample_does_not_fail_the_request(bad_time) -> None:
-    """A reply's time only feeds the hub clock offset; it can't fail a request."""
-    good_ms = 1_795_387_887_470
-    session = FakeSession([_device_list_reply(good_ms), _device_list_reply(bad_time)])
-    client = YoLinkClient("hub.local", FakeTokenManager(), session)
-
-    asyncio.run(client.get_devices())
-    measured = client.hub_clock_offset
-    assert measured is not None
-
-    devices = asyncio.run(client.get_devices())
-
-    assert [device.device_id for device in devices] == [make_device_id("door-api")]
-    # The unusable sample is ignored and the earlier measurement kept.
-    assert client.hub_clock_offset == measured
-
-
 def test_set_state_does_not_retry_transport_disconnect() -> None:
     """State-changing commands should not be duplicated after transport errors."""
     session = FakeSession([aiohttp.ClientConnectionError()])

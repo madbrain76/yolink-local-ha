@@ -37,8 +37,11 @@ from .const import (
     EVENT_BUTTON,
     EVENT_DATA_RECORD,
     LOCK_V2_DEVICE_TYPE,
+    SMART_REMOTER_PRESS_EVENTS,
     UPDATE_INTERVAL,
     smart_remoter_button_count,
+    smart_remoter_button_unique_id,
+    smart_remoter_trigger_types,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,14 +63,6 @@ STALE_REPORT_AGE = timedelta(hours=12)
 # recently stays available through such a poll.
 LOCK_OFFLINE_GRACE = timedelta(minutes=30)
 MQTT_EVENT_MAX_DELAY = timedelta(minutes=30)
-# A button press is a command, not a state, so a late one is dropped rather than
-# acted on. Lateness is measured after correcting for the hub's clock offset, so
-# this bound covers delivery delay, not clock skew.
-BUTTON_EVENT_MAX_AGE = timedelta(seconds=60)
-# Only a status change is a press. getState and other report types replay the
-# last press, which must never be mistaken for a new one.
-SMART_REMOTER_PRESS_EVENTS = frozenset({"SmartRemoter.StatusChange"})
-SMART_REMOTER_PRESS_TYPES = {"Press": "short_press", "LongPress": "long_press"}
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
 DEVICE_DISCOVERY_MIN_SPACING = timedelta(seconds=10)
 HUB_HEALTH_FAILURE_THRESHOLD = 2
@@ -207,40 +202,6 @@ def _diagnostic_online(value: Any) -> str:
     if value is False:
         return "False"
     return "<missing>" if value is None else "<invalid>"
-
-
-def smart_remoter_trigger_types(
-    event_data: dict[str, Any], button_count: int
-) -> list[str]:
-    """Translate a SmartRemoter event into cloud-integration trigger types.
-
-    keyMask bit 0 is button 1, so ``{"keyMask": 2, "type": "Press"}`` becomes
-    ``["button_2_short_press"]``. A mask with several bits set yields one
-    trigger type per button. Unknown press types, malformed payloads and a mask
-    naming a button beyond ``button_count`` yield nothing: a report naming a
-    button the remote doesn't have can't be trusted for its other bits either.
-    """
-    press = event_data.get("event")
-    if not isinstance(press, dict):
-        return []
-    raw_type = press.get("type")
-    press_type = (
-        SMART_REMOTER_PRESS_TYPES.get(raw_type) if isinstance(raw_type, str) else None
-    )
-    key_mask = press.get("keyMask")
-    if (
-        press_type is None
-        or not isinstance(key_mask, int)
-        or isinstance(key_mask, bool)
-        or key_mask <= 0
-        or key_mask >= 1 << button_count
-    ):
-        return []
-    return [
-        f"button_{bit + 1}_{press_type}"
-        for bit in range(button_count)
-        if key_mask & (1 << bit)
-    ]
 
 
 def _went_offline(previous: dict[str, Any], current: dict[str, Any]) -> bool:
@@ -386,6 +347,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             f"{DOMAIN}.{config_entry_id}.contacts",
         )
         self._contact_store_enabled = False
+        # Unique ids of SmartRemoter button entities subscribed to presses.
+        self._listening_buttons: set[str] = set()
         # SmartRemoters of an unsupported model, already warned about once.
         self._unsupported_remoters_logged: set[str] = set()
         self._logged_stale_offline_reports: dict[str, str] = {}
@@ -1349,13 +1312,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if (
             device.device_type == "SmartRemoter"
             and event.event in SMART_REMOTER_PRESS_EVENTS
-            and self._registered_device(device_id) is None
+            and not self._press_delivery_ready(device)
         ):
             # Checked before the duplicate and replay checks so that a press
             # we cannot deliver yet is not recorded as handled. A copy arriving
-            # once the device is registered can still fire.
+            # once the buttons are listening can still fire.
             _LOGGER.debug(
-                "Ignoring SmartRemoter press for unregistered device %s", device_id
+                "Ignoring SmartRemoter press for %s: its buttons are not ready",
+                device_id,
             )
             return
         if self._is_duplicate_mqtt_event(event):
@@ -1578,6 +1542,36 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             identifiers={(DOMAIN, device_id)}
         )
 
+    @callback
+    def async_set_button_listening(self, unique_id: str, listening: bool) -> None:
+        """Record whether a SmartRemoter button entity is receiving presses."""
+        if listening:
+            self._listening_buttons.add(unique_id)
+        else:
+            self._listening_buttons.discard(unique_id)
+
+    def _press_delivery_ready(self, device: Device) -> bool:
+        """Return True once a press can reach every enabled button entity.
+
+        The device registry entry outlives restarts and reloads, so it exists
+        before the event platform has set the entities up. Until each enabled
+        button entity is listening, a press is ignored without being claimed,
+        and a later copy of it can still be delivered. A button whose entity
+        the user disabled is not waited for, so device triggers keep working.
+        """
+        if self._registered_device(device.device_id) is None:
+            return False
+        entity_registry = er.async_get(self.hass)
+        for button in range(1, smart_remoter_button_count(device.model) + 1):
+            unique_id = smart_remoter_button_unique_id(device.device_id, button)
+            if unique_id in self._listening_buttons:
+                continue
+            entity_id = entity_registry.async_get_entity_id("event", DOMAIN, unique_id)
+            entry = entity_registry.async_get(entity_id) if entity_id else None
+            if entry is None or not entry.disabled:
+                return False
+        return True
+
     def _fire_smart_remoter_events(self, event: DeviceEvent) -> None:
         """Fire one button event per pressed key of a new, timely press.
 
@@ -1608,28 +1602,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 event.data.get("event"),
             )
             return
-        # Without the hub's time a press cannot be shown to be fresh, and
+        # Without the hub's time the delivery delay check cannot apply, and
         # without its msgid a replay cannot be recognized, so it is dropped.
-        event_time = self._mqtt_event_timestamp(event)
-        if event_time is None or self._mqtt_contact_identity(event) is None:
+        if (
+            self._mqtt_event_timestamp(event) is None
+            or self._mqtt_contact_identity(event) is None
+        ):
             _LOGGER.info(
                 "Dropping SmartRemoter press for %s without a usable time and "
                 "msgid: %s",
                 event.device_id,
-                ", ".join(trigger_types),
-            )
-            return
-        # Measure lateness on Home Assistant's clock, so that a hub clock that is
-        # slow or fast does not make a fresh press look late, or a late one fresh.
-        hub_clock_offset = self._client.hub_clock_offset
-        if hub_clock_offset is not None:
-            event_time -= hub_clock_offset
-        age = dt_util.utcnow() - event_time
-        if age > BUTTON_EVENT_MAX_AGE:
-            _LOGGER.info(
-                "Dropping SmartRemoter press for %s received %.0f s late: %s",
-                event.device_id,
-                age.total_seconds(),
                 ", ".join(trigger_types),
             )
             return

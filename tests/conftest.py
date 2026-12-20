@@ -221,6 +221,13 @@ def _install_homeassistant_stubs() -> None:
             # Like Home Assistant: a coordinator update writes the entity state.
             self.async_write_ha_state()
 
+        async def async_added_to_hass(self) -> None:
+            return None
+
+        def async_on_remove(self, func) -> None:
+            # Like Home Assistant: called back, in order, when removed.
+            self.__dict__.setdefault("_on_remove", []).append(func)
+
     update_coordinator.DataUpdateCoordinator = DataUpdateCoordinator
     update_coordinator.CoordinatorEntity = CoordinatorEntity
 

@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
+import sys
 import time
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import aiohttp
@@ -20,6 +23,24 @@ from yolink_tooling_common import (
     normalize_event_payload,
     normalize_host,
 )
+
+INTEGRATION_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "yolocal"
+
+
+def _load_integration_file(name: str, relative_path: str) -> ModuleType:
+    """Load one Home Assistant-free file of the integration, without its package."""
+    spec = importlib.util.spec_from_file_location(name, INTEGRATION_DIR / relative_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# The integration's own model table and press decoder, so that this script
+# reports a press exactly when the integration would fire one.
+yolocal_const = _load_integration_file("yolocal_const", "const.py")
+yolocal_device = _load_integration_file("yolocal_device", "api/device.py")
 
 
 def extract_th(state: dict[str, Any]) -> dict[str, float | int | None]:
@@ -81,19 +102,25 @@ def extract_motion(state: dict[str, Any]) -> str | None:
     return None
 
 
-PRESS_TYPES = {"Press": "short_press", "LongPress": "long_press"}
+def classify_button_event(
+    event_name: Any, event_data: Any, button_count: int
+) -> tuple[bool, str]:
+    """Judge a SmartRemoter packet as the integration does.
 
-
-def describe_press(press: Any) -> str:
-    """Describe a SmartRemoter event the way the integration names triggers."""
-    if not isinstance(press, dict):
-        return f"no press ({press!r})"
-    key_mask = press.get("keyMask")
-    press_type = PRESS_TYPES.get(press.get("type"), f"unknown type {press.get('type')!r}")
-    if not isinstance(key_mask, int) or isinstance(key_mask, bool) or key_mask <= 0:
-        return f"invalid keyMask {key_mask!r} ({press_type})"
-    buttons = [f"button_{bit + 1}" for bit in range(8) if key_mask & (1 << bit)]
-    return f"{' + '.join(buttons)} {press_type} (keyMask={key_mask})"
+    Returns whether the integration would fire it as a press, and a line
+    describing it. Only a StatusChange whose press the integration's decoder
+    accepts for this model counts; anything else is reported, never detected.
+    """
+    press = event_data.get("event") if isinstance(event_data, dict) else None
+    if (
+        not isinstance(event_name, str)
+        or event_name not in yolocal_const.SMART_REMOTER_PRESS_EVENTS
+    ):
+        return False, f"NOT A PRESS: {event_name!r}: {press!r}"
+    trigger_types = yolocal_const.smart_remoter_trigger_types(event_data, button_count)
+    if not trigger_types:
+        return False, f"REJECTED (the integration ignores it): {event_name}: {press!r}"
+    return True, f"PRESS DETECTED: {', '.join(trigger_types)} ({event_name}: {press!r})"
 
 
 def diff_states(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
@@ -299,9 +326,19 @@ async def run(args: argparse.Namespace) -> int:
             print(f"Initial motion state={baseline_motion}")
             print(f"Waiting up to {args.timeout}s for motion state change...")
         elif kind == "button":
-            last_press = (current_state.get("state") or {}).get("event")
+            model = yolocal_device.Device.from_api(device).model
+            button_count = yolocal_const.smart_remoter_button_count(model)
+            nested = current_state.get("state")
+            last_press = nested.get("event") if isinstance(nested, dict) else None
             print(f"Watching device: {device.get('name')} ({device_id})")
-            print(f"Last press per getState (not a new press): {describe_press(last_press)}")
+            if button_count:
+                print(f"Model {model}: {button_count} buttons")
+            else:
+                print(
+                    f"Model {model} is not supported: the integration ignores its "
+                    "presses, so none will be reported as detected."
+                )
+            print(f"Last press per getState (not a new press): {last_press!r}")
             print(f"Waiting up to {args.timeout}s for a button press...")
         elif kind == "any":
             print(f"Watching device: {device.get('name')} ({device_id})")
@@ -333,21 +370,19 @@ async def run(args: argparse.Namespace) -> int:
 
             if kind == "button":
                 received_ms = time.time() * 1000
-                event_name = payload.get("event")
-                press = event_data.get("event")
                 hub_ms = payload.get("time")
                 if isinstance(hub_ms, (int, float)) and not isinstance(hub_ms, bool):
                     # Positive: the hub stamped it before this machine got it.
                     timing = f"local receipt - hub time = {(received_ms - hub_ms) / 1000:+.3f} s"
                 else:
                     timing = "no hub time in payload"
-                if event_name != "SmartRemoter.StatusChange":
-                    print(f"NOT A PRESS: {event_name}: {describe_press(press)}; {timing}")
-                    return
-                print("PRESS DETECTED")
-                print(f"  {event_name}: {describe_press(press)}")
+                is_press, description = classify_button_event(
+                    payload.get("event"), event_data, button_count
+                )
+                print(description)
                 print(f"  {timing}")
-                loop.call_soon_threadsafe(done.set)
+                if is_press:
+                    loop.call_soon_threadsafe(done.set)
                 return
 
             old_state = dict(current_state)
