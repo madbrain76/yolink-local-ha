@@ -56,7 +56,7 @@ async def async_setup_device_entities(
         removed: list[str] = []
         for entity in entities:
             if isinstance(entity, YoLocalEntity):
-                entity_id = getattr(entity, "entity_id", None)
+                entity_id = entity.registry_entity_id()
                 await entity.async_remove_from_hass()
                 if entity_id:
                     removed.append(entity_id)
@@ -109,7 +109,7 @@ async def async_setup_device_entities(
             built_models.pop(device_id, None)
             for entity in entities_by_device_id.pop(device_id, []):
                 if isinstance(entity, YoLocalEntity):
-                    entity_id = getattr(entity, "entity_id", None)
+                    entity_id = entity.registry_entity_id()
                     await entity.async_remove_from_hass()
                     if entity_id:
                         removed.append(entity_id)
@@ -236,14 +236,28 @@ class YoLocalEntity(CoordinatorEntity[YoLocalCoordinator]):
             return value
         return self.device_state.get(key)
 
+    def registry_entity_id(self) -> str | None:
+        """Return the entity ID of this entity's own registry entry, if it has one.
+
+        The entry is found by unique ID and must belong to this config entry.
+        The entity's own ``entity_id`` can be out of date: after a rename its
+        former ID may belong to an unrelated entity, which must not be removed.
+        """
+        domain = str(getattr(self, "entity_id", None) or "").partition(".")[0]
+        if not domain or self.unique_id is None:
+            return None
+        registry = er.async_get(self.coordinator.hass)
+        entity_id = registry.async_get_entity_id(domain, DOMAIN, self.unique_id)
+        entry = registry.async_get(entity_id) if entity_id else None
+        if entry is None or entry.config_entry_id != self.coordinator.config_entry_id:
+            return None
+        return entity_id
+
     async def async_remove_from_hass(self) -> None:
         """Remove this entity from HA, including its registry entry when present."""
-        entity_id = getattr(self, "entity_id", None)
-        if entity_id:
-            registry = er.async_get(self.coordinator.hass)
-            if registry.async_get(entity_id) is not None:
-                registry.async_remove(entity_id)
-                return
+        if (entity_id := self.registry_entity_id()) is not None:
+            er.async_get(self.coordinator.hass).async_remove(entity_id)
+            return
         if hasattr(self, "async_remove"):
             await self.async_remove()
 

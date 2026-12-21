@@ -15,9 +15,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import LOCK_V2_DEVICE_TYPE
+from .const import LOCK_V2_DEVICE_TYPE, METER_UNIT_LITERS
 from .coordinator import (
     NO_BATTERY_SENTINEL,
+    WATER_METER_COUNT_CONVERSIONS,
     YoLocalCoordinator,
     device_contact_timestamp,
 )
@@ -29,13 +30,6 @@ METER_STEP_FACTOR_SCALE = 100_000
 # captures/devices/WaterMeterController-2; every other model keeps the scaled
 # step size (raw x factor / METER_STEP_FACTOR_SCALE) until captures show otherwise.
 STEPS_PER_UNIT_MODELS = ("YS5018",)
-# Liters per WaterMeterController meterUnit code (the codes yolink-api uses).
-METER_UNIT_LITERS: dict[int, float] = {
-    0: 3.785411784,  # US gallon
-    1: 2831.6846592,  # hundred cubic feet
-    2: 1000.0,  # cubic meter
-    3: 1.0,  # liter
-}
 # WaterMeterController models that send dailyUsage as a bare count, so they have
 # no Daily usage count.
 BARE_DAILY_USAGE_MODELS = ("YS5018",)
@@ -75,7 +69,12 @@ def water_meter_volume(
             # Without a positive factor and a known unit there is no safe reading.
             return None
         return raw / factor * liters
-    # Every other model keeps the conversion this integration has always used.
+    # Every other named model keeps the conversion this integration has always
+    # used for this device type, including models without a capture. That is a
+    # deliberate exception to showing unknown for unconfirmed data: it is the
+    # existing behaviour, no report says it is wrong for those models, and
+    # dropping it would take working readings away from their users. A new
+    # conversion is added only with captures that confirm it.
     if factor <= 0:
         return None
     return raw * factor / METER_STEP_FACTOR_SCALE
@@ -312,7 +311,12 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
         if self._key not in {"meter", "amount"}:
             return value
 
-        attributes = self.state_value("attributes", fallback=True)
+        # The attributes this count was reported under, not the latest ones: a
+        # unit or factor change must not turn an old count into a new volume.
+        conversions = self.state_value(WATER_METER_COUNT_CONVERSIONS) or {}
+        attributes = conversions.get(self._parent or self._key)
+        if attributes is None:
+            attributes = self.state_value("attributes", fallback=True)
         if not isinstance(attributes, dict):
             return None
         factor = attributes.get("meterStepFactor")

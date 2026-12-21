@@ -551,6 +551,7 @@ def _flowsmart_event(capture_name: str, data: dict, *, later_ms: int = 1000) -> 
     payload = copy.deepcopy(capture["mqtt_payload"])
     payload["event"] = "WaterMeterController.Report"
     payload["time"] += later_ms
+    payload["msgid"] = f"{payload['msgid']}-{later_ms}"
     payload["data"] = data
     return DeviceEvent.from_payload(payload)
 
@@ -571,14 +572,15 @@ def _flowsmart_meter_readings(coordinator, device) -> tuple[float, float]:
         ({"meterStepFactor": 10}, (259863.3, 461.0)),
         # The step factor is left out: the known factor is kept.
         ({"meterUnit": 3}, (259863.3, 461.0)),
-        # An explicit unit change wins: 1 gallon is 3.785411784 L.
-        ({"meterStepFactor": 10, "meterUnit": 0}, (259863.3 * 3.785411784, 461.0 * 3.785411784)),
+        # A changed unit or factor without a new count keeps the last volume.
+        ({"meterStepFactor": 10, "meterUnit": 0}, (259863.3, 461.0)),
+        ({"meterStepFactor": 100}, (259863.3, 461.0)),
     ],
 )
 def test_partial_attributes_update_keeps_the_known_meter_unit(
     monkeypatch, partial_attributes: dict, expected_liters: tuple[float, float]
 ) -> None:
-    """An MQTT update whose attributes leave out the unit or factor keeps the readings."""
+    """An MQTT update that carries attributes but no count never changes a volume."""
     coordinator = make_coordinator()
     device = make_device(
         device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
@@ -594,6 +596,169 @@ def test_partial_attributes_update_keeps_the_known_meter_unit(
     attributes = coordinator.get_state(device.device_id)["state"]["attributes"]
     assert {key: attributes[key] for key in partial_attributes} == partial_attributes
     assert _flowsmart_meter_readings(coordinator, device) == pytest.approx(expected_liters)
+
+
+def test_changed_meter_unit_applies_from_the_next_count(monkeypatch) -> None:
+    """After a unit change, each volume switches when its own count is reported.
+
+    The YS5018-UC goes from liters to gallons. The cached count keeps reading
+    259,863.3 L, so HA counts no usage, until a report brings a new count. A
+    later daily usage count converts on its own.
+    """
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
+    )
+    coordinator._devices[device.device_id] = device
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
+    coordinator._on_device_event(
+        _flowsmart_event("mqtt_0001.json", {"attributes": {"meterUnit": 0}})
+    )
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx((259863.3, 461.0))
+
+    gallons = 3.785411784
+    coordinator._on_device_event(
+        _flowsmart_event("mqtt_0001.json", {"meter": 686487}, later_ms=2000)
+    )
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx(
+        (68648.7 * gallons, 461.0)
+    )
+    coordinator._on_device_event(
+        _flowsmart_event("mqtt_0001.json", {"dailyUsage": 1220}, later_ms=3000)
+    )
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx(
+        (68648.7 * gallons, 122.0 * gallons)
+    )
+
+
+def test_repeated_count_with_a_changed_unit_keeps_its_volume(monkeypatch) -> None:
+    """A full payload repeating the count under a new unit records no usage either."""
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
+    )
+    coordinator._devices[device.device_id] = device
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
+    capture = json.loads((CAPTURES / "WaterMeterController-2/mqtt_0001.json").read_text())
+    payload = copy.deepcopy(capture["mqtt_payload"]["data"])
+    payload["attributes"]["meterUnit"] = 0
+
+    for later_ms in (2000, 3000):
+        coordinator._on_device_event(
+            _flowsmart_event("mqtt_0001.json", copy.deepcopy(payload), later_ms=later_ms)
+        )
+        assert _flowsmart_meter_readings(coordinator, device) == pytest.approx((259863.3, 461.0))
+
+
+def test_identical_run_after_a_unit_change_uses_the_new_unit() -> None:
+    """The same usage count with a new meter count is a new run, not a repeat."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device.device_id] = device
+    for meter, unit in ((100, 3), (101, 0)):
+        coordinator._states[device.device_id] = coordinator._merge_state_payload(
+            coordinator.get_state(device.device_id),
+            coordinator._normalize_http_state(
+                {
+                    "meter": meter,
+                    "dailyUsage": 1,
+                    "attributes": {"meterStepFactor": 10, "meterUnit": unit},
+                },
+                device,
+            ),
+        )
+
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx(
+        (10.1 * 3.785411784, 0.1 * 3.785411784)
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "expected"),
+    [
+        # The first conversion gave no volume, so the corrected one applies.
+        ({"meterStepFactor": 0, "meterUnit": 3}, {"meterStepFactor": 10}, 10.0),
+        ({"meterStepFactor": 10, "meterUnit": 9}, {"meterUnit": 3}, 10.0),
+        ({"meterStepFactor": 10}, {"meterUnit": 3}, 10.0),
+        # The unit comes with another factor: never convert with a mixed pair.
+        ({"meterStepFactor": 10}, {"meterStepFactor": 100, "meterUnit": 0}, None),
+    ],
+)
+def test_count_without_a_volume_takes_a_corrected_conversion(
+    first: dict, then: dict, expected: float | None
+) -> None:
+    """A count that never had a volume recovers when usable attributes arrive."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device.device_id] = device
+    for data in ({"meter": 100, "attributes": first}, {"attributes": then}):
+        coordinator._states[device.device_id] = coordinator._merge_state_payload(
+            coordinator.get_state(device.device_id),
+            coordinator._normalize_http_state(data, device),
+        )
+
+    assert _flowsmart_meter_readings(coordinator, device)[0] == expected
+
+
+@pytest.mark.parametrize("owner", ["reused by another integration", "other config entry"])
+def test_retiring_an_entity_removes_only_its_own_registry_entry(owner: str) -> None:
+    """A retired entity is found by unique ID, not by the entity ID it remembers.
+
+    The Daily usage count was renamed and its former ID went to another entity.
+    Naming the YS5018-UC removes the renamed row, with its statistics, and
+    leaves the other entity alone. A row of another config entry is never its own.
+    """
+    registry = er.async_get(None)
+    cleared: list[list[str]] = []
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {
+        DOMAIN: {"entry": coordinator},
+        "recorder_instance": SimpleNamespace(async_clear_statistics=cleared.append),
+    }
+    device_id = make_device_id("flowsmart-renamed")
+    unique_id = f"{device_id}_dailyUsage_times"
+    coordinator._devices[device_id] = make_device(
+        device_id=device_id, device_type="WaterMeterController", model=None
+    )
+    added: list = []
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    asyncio.run(async_setup_sensor_entry(hass, entry, added.extend))
+    count = next(entity for entity in added if entity.unique_id == unique_id)
+    count.entity_id = "sensor.daily_usage_count"
+    own_entry = "entry" if owner == "reused by another integration" else "other-entry"
+    rows = {
+        "sensor.daily_usage_count": ("other", "unrelated", "other-entry"),
+        "sensor.renamed_count": (DOMAIN, unique_id, own_entry),
+    }
+    for entity_id, (platform, row_unique_id, config_entry_id) in rows.items():
+        registry.entities[entity_id] = SimpleNamespace(
+            entity_id=entity_id,
+            platform=platform,
+            unique_id=row_unique_id,
+            config_entry_id=config_entry_id,
+        )
+    named = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
+
+    async def get_devices() -> list[Device]:
+        return [named]
+
+    coordinator._client = SimpleNamespace(get_devices=get_devices, host="127.0.0.1")
+    try:
+        assert asyncio.run(coordinator._async_refresh_devices()) is True
+        for coro in hass._scheduled_coroutines:
+            asyncio.run(coro)
+        remaining = {entity_id for entity_id in rows if registry.async_get(entity_id)}
+    finally:
+        for entity_id in rows:
+            registry.entities.pop(entity_id, None)
+
+    if own_entry == "entry":
+        assert remaining == {"sensor.daily_usage_count"}
+        assert cleared == [["sensor.renamed_count"]]
+    else:
+        assert remaining == set(rows)
+        assert cleared == []
 
 
 def test_http_poll_with_partial_attributes_keeps_the_known_meter_unit() -> None:

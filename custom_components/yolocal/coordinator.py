@@ -37,6 +37,7 @@ from .const import (
     DOMAIN,
     EVENT_DATA_RECORD,
     LOCK_V2_DEVICE_TYPE,
+    METER_UNIT_LITERS,
     UPDATE_INTERVAL,
 )
 
@@ -274,6 +275,10 @@ def _keep_current_fields(
 
 # WaterMeterController attributes its readings are converted with.
 WATER_METER_CONVERSION_ATTRIBUTES = ("meterStepFactor", "meterUnit")
+# WaterMeterController counts that are converted to a volume, and the state key
+# that holds the conversion attributes each one was reported under.
+WATER_METER_COUNTS = ("meter", "dailyUsage", "recentUsage")
+WATER_METER_COUNT_CONVERSIONS = "_countConversions"
 # Device types whose readings and entities depend on the model: how a
 # WaterMeterController's meter converts, and whether it has a Daily usage count.
 MODEL_DEPENDENT_DEVICE_TYPES = frozenset({"WaterMeterController"})
@@ -305,6 +310,56 @@ def _keep_conversion_attributes(existing: Any, incoming: Any) -> dict[str, Any] 
         if key in existing and key not in incoming
     }
     return {**incoming, **kept} if kept else None
+
+
+def _count_conversions(existing: Any, incoming: dict[str, Any], merged: dict[str, Any]) -> dict[str, Any]:
+    """Return the conversion attributes behind each water meter count in a merge.
+
+    A count converts with the attributes it was first reported under. When the
+    unit or step factor changes and the count does not, no water has run, so the
+    count keeps its conversion, and its volume, until it changes. That holds
+    for an update without the count and for a full report or poll repeating it.
+    A usage count reported along with a new meter count is new even if it looks
+    the same: two short runs can use the same amount.
+    """
+    existing = existing if isinstance(existing, dict) else {}
+
+    def inputs(state: dict[str, Any]) -> dict[str, Any]:
+        attributes = state.get("attributes")
+        attributes = attributes if isinstance(attributes, dict) else {}
+        return {
+            key: attributes[key]
+            for key in WATER_METER_CONVERSION_ATTRIBUTES
+            if attributes.get(key) is not None
+        }
+
+    recorded = existing.get(WATER_METER_COUNT_CONVERSIONS, {})
+    latest = inputs(merged)
+
+    water_ran = "meter" in existing and merged.get("meter") != existing["meter"]
+
+    def conversion(count: str) -> dict[str, Any]:
+        if (
+            count not in existing
+            or merged[count] != existing[count]
+            or (count in incoming and water_ran)
+        ):
+            return latest
+        known = recorded.get(count, inputs(existing))
+        factor = known.get("meterStepFactor")
+        if not isinstance(factor, (int, float)) or isinstance(factor, bool) or factor <= 0:
+            return latest  # It never gave a volume.
+        unit = known.get("meterUnit")
+        if (
+            not (type(unit) is int and unit in METER_UNIT_LITERS)
+            and latest.get("meterStepFactor") == factor
+        ):
+            # Without a known unit it gave no volume either, or the model
+            # doesn't use the unit. The factor is still the one it came with.
+            return latest
+        return known
+
+    return {count: conversion(count) for count in WATER_METER_COUNTS if count in merged}
 
 
 def _with_attributes(state: dict[str, Any], confirmed: dict[str, Any]) -> dict[str, Any]:
@@ -1899,6 +1954,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if event_state is None:
             return None
         if isinstance(event_state, dict):
+            merged = event_state
             if isinstance(existing_state, dict):
                 merged = {**existing_state, **event_state}
                 attributes = _keep_conversion_attributes(
@@ -1906,8 +1962,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 )
                 if attributes is not None:
                     merged["attributes"] = attributes
-                return merged
-            return event_state
+            conversions = _count_conversions(existing_state, event_state, merged)
+            if conversions:
+                merged = {**merged, WATER_METER_COUNT_CONVERSIONS: conversions}
+            return merged
         if isinstance(existing_state, dict):
             return {**existing_state, "state": event_state}
         return event_state
@@ -2205,6 +2263,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 continue
             self._remove_entity_registry_entries(device_id)
             registry.async_remove_device(entry.id)
+
+    @property
+    def config_entry_id(self) -> str:
+        """Return the ID of the config entry this coordinator serves."""
+        return self._config_entry_id
 
     def _entity_registry_rows(self) -> list[Any]:
         """Return entity-registry rows owned by this config entry."""
