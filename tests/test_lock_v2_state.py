@@ -710,6 +710,51 @@ def test_lock_command_check_read_confirms_after_its_mqtt_echo(monkeypatch) -> No
     assert writes == [{"state": {"lock": "locked"}}]
 
 
+def test_lock_command_is_resent_when_a_newer_unlock_contradicts_the_check_read(
+    monkeypatch,
+) -> None:
+    """A check reply does not confirm a lock command over a newer unlock.
+
+    The lock command times out. While its check read is in flight the lock
+    reports an unlock; the reply still says locked. The unlock is newer, so the
+    command is sent again, as on main.
+    """
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+    coordinator, device, mqtt = lock_harness()
+    coordinator._states[device.device_id] = {
+        "online": True,
+        "state": {"lock": "unlocked", "door": "closed"},
+    }
+    writes: list[dict] = []
+
+    async def set_state(_device, params):
+        writes.append(params)
+        if len(writes) == 1:
+            raise TimeoutError
+        return {}
+
+    async def get_state(_device):
+        mqtt(UNLOCK_ALERT)
+        return {"online": True, "state": {"lock": "locked", "door": "closed"}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, set_state=set_state, switch_host=lambda: None
+    )
+
+    asyncio.run(
+        coordinator._async_send_command_with_transport_recovery(
+            device, {"state": {"lock": "locked"}}
+        )
+    )
+
+    assert lock_of(coordinator, device) == "unlocked"
+    assert writes == [{"state": {"lock": "locked"}}] * 2
+
+
 def test_lock_command_confirmed_by_mqtt_stays_confirmed_after_an_older_read(
     monkeypatch,
 ) -> None:

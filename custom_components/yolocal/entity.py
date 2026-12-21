@@ -265,8 +265,12 @@ class YoLocalEntity(CoordinatorEntity[YoLocalCoordinator]):
 
         # Contact is a device report timestamp or a newly received MQTT device
         # event. A cached getState reply and its envelope timestamp cannot
-        # extend battery-device liveness.
+        # extend battery-device liveness. The state carries it only once a
+        # payload has arrived. Until then (a live read can wait behind others
+        # after a restart) the coordinator's saved contact decides.
         last_contact = device_contact_timestamp(state)
+        if last_contact is None:
+            last_contact = self.coordinator.last_contact_at(self._device.device_id)
         if last_contact is not None:
             if dt_util.utcnow() - last_contact > STALE_REPORT_AGE:
                 return False
