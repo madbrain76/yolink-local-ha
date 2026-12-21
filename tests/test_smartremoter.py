@@ -211,6 +211,30 @@ def test_presses_use_the_usual_delivery_delay_check(monkeypatch, delay, expected
     assert fired_types(coordinator) == expected
 
 
+@pytest.mark.parametrize(
+    ("delay", "expected"),
+    [
+        (timedelta(seconds=0.1), ["button_1_short_press"]),
+        (timedelta(minutes=31), []),
+        (timedelta(hours=2), []),
+    ],
+)
+def test_press_with_report_at_still_uses_the_delay_check(
+    monkeypatch, delay, expected
+) -> None:
+    """Other reports carrying a reportAt skip the delay check; presses don't.
+
+    Regression: a press carrying a reportAt fired however late it arrived, and
+    a copy could fire again once the record of fired presses had expired.
+    """
+    coordinator = make_coordinator()
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    payload["data"]["reportAt"] = "2026-12-20T00:00:00.000Z"
+    deliver(coordinator, monkeypatch, payload, delay)
+
+    assert fired_types(coordinator) == expected
+
+
 def test_polled_state_never_fires_a_press(monkeypatch) -> None:
     coordinator = make_coordinator()
     get_state = load("http_initial.json")["response"]["data"]
@@ -316,12 +340,12 @@ def test_press_before_buttons_listen_is_not_claimed(monkeypatch) -> None:
     payload = load("mqtt_0001.json")["mqtt_payload"]
 
     deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.1))
-    asyncio.run(button_1.async_added_to_hass())
+    asyncio.run(button_2.async_added_to_hass())
     deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.2))
-    # Every enabled button must be listening, not just one of them.
+    # The pressed button's entity must be listening, not just another one.
     assert fired_types(coordinator) == []
 
-    asyncio.run(button_2.async_added_to_hass())
+    asyncio.run(button_1.async_added_to_hass())
     deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.3))
     deliver(coordinator, monkeypatch, payload, timedelta(seconds=0.4))
     deliver_fired_events(coordinator, entities)
@@ -331,7 +355,7 @@ def test_press_before_buttons_listen_is_not_claimed(monkeypatch) -> None:
     assert [e.last_event_type for e in entities] == ["short_press", None]
 
     # Unloading the entities (reload, shutdown) makes the remote not ready.
-    for callback in button_2._on_remove:
+    for callback in button_1._on_remove:
         callback()
     later = copy.deepcopy(payload)
     later["msgid"] = f"{payload['msgid']}1"
@@ -372,6 +396,124 @@ def test_enabled_but_unloaded_button_entity_blocks_presses(monkeypatch) -> None:
     replay(coordinator, monkeypatch, "mqtt_0004.json")
 
     assert fired_types(coordinator) == []
+
+
+def test_reenabled_button_does_not_block_the_other_buttons(monkeypatch) -> None:
+    """Re-enabling an entity reloads the integration only after 30 seconds.
+
+    Meanwhile that button's entity is enabled but not loaded. Presses of the
+    remote's other, working buttons must still fire.
+    """
+    registry = er.async_get(None)
+    unique_id = smart_remoter_button_unique_id(DEVICE.device_id, 2)
+    monkeypatch.setitem(
+        registry.entities,
+        "event.shop_fob_button_2",
+        SimpleNamespace(platform=DOMAIN, unique_id=unique_id, disabled=False),
+    )
+    coordinator = make_coordinator(listening=False)
+    coordinator.async_set_button_listening(
+        smart_remoter_button_unique_id(DEVICE.device_id, 1), True
+    )
+    replay(coordinator, monkeypatch, "mqtt_0003.json")  # button 1, long press
+    replay(coordinator, monkeypatch, "mqtt_0004.json")  # button 2, long press
+
+    assert fired_types(coordinator) == ["button_1_long_press"]
+
+
+def test_press_resent_after_busy_traffic_fires_once(monkeypatch) -> None:
+    """The shared replay cache holds only the newest reports of all devices.
+
+    Regression: after more than its limit of other reports, it had forgotten
+    the press, and a copy still inside the 30-minute delivery window fired it
+    again.
+    """
+    coordinator = make_coordinator()
+    sensor = Device("Leak-1", "Leak", "token", "LeakSensor", "LeakSensor", "YS7903-UC")
+    coordinator._devices[sensor.device_id] = sensor
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    deliver(coordinator, monkeypatch, copy.deepcopy(payload), timedelta(seconds=0.1))
+    # 1030 reports from another device over the next 17 minutes, each going
+    # through the message handler like the press.
+    for n in range(1, 1031):
+        report = {
+            "deviceId": sensor.device_id,
+            "event": "LeakSensor.Report",
+            "msgid": str(int(payload["msgid"]) + 1000 * n),
+            "time": payload["time"] + 1000 * n,
+            "data": {"state": "normal", "battery": 4},
+        }
+        deliver(coordinator, monkeypatch, report, timedelta(seconds=0.1))
+    press_id = coordinator._mqtt_contact_identity(DeviceEvent.from_payload(payload))
+    assert press_id not in coordinator._contact_events  # forgotten by the cache
+
+    deliver(coordinator, monkeypatch, copy.deepcopy(payload), timedelta(minutes=18))
+    assert fired_types(coordinator) == ["button_1_short_press"]
+
+    # Also after a restart: the record of fired presses is saved.
+    restarted = make_coordinator(coordinator._contact_store.data)
+    deliver(restarted, monkeypatch, copy.deepcopy(payload), timedelta(minutes=19))
+    assert fired_types(restarted) == []
+
+
+def test_fired_press_record_lasts_as_long_as_the_delay_check(monkeypatch) -> None:
+    coordinator = make_coordinator()
+    first = load("mqtt_0001.json")["mqtt_payload"]
+    deliver(coordinator, monkeypatch, first, timedelta(seconds=0.1))
+    later = copy.deepcopy(first)
+    later["msgid"] = str(int(first["msgid"]) + 31 * 60 * 1000)
+    later["time"] = first["time"] + 31 * 60 * 1000
+    deliver(coordinator, monkeypatch, later, timedelta(seconds=0.1))
+
+    # By then a copy of the first press would fail the delay check anyway.
+    assert list(coordinator._press_events) == [
+        coordinator._mqtt_contact_identity(DeviceEvent.from_payload(later))
+    ]
+
+
+def test_fired_press_record_is_pruned_on_load(monkeypatch) -> None:
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    sent_at = hub_time(payload)
+    stored = {
+        "press_events": {
+            "SmartRemoter-1|SmartRemoter.StatusChange|old": (
+                sent_at - timedelta(minutes=31)
+            ).isoformat(),
+            "SmartRemoter-1|SmartRemoter.StatusChange|recent": sent_at.isoformat(),
+        }
+    }
+    set_now(monkeypatch, sent_at)
+    coordinator = make_coordinator(stored)
+
+    assert list(coordinator._press_events) == [
+        "SmartRemoter-1|SmartRemoter.StatusChange|recent"
+    ]
+
+
+def test_fired_press_record_drops_removed_remotes(monkeypatch) -> None:
+    coordinator = make_coordinator()
+    replay(coordinator, monkeypatch, "mqtt_0001.json")
+    assert coordinator._press_events
+
+    coordinator._prune_contact_state({"Leak-1"})
+
+    assert coordinator._press_events == {}
+
+
+def test_fired_press_record_is_bounded(monkeypatch) -> None:
+    """Presses the hub stamped in the future are kept until that time + 30 min."""
+    coordinator = make_coordinator()
+    payload = load("mqtt_0001.json")["mqtt_payload"]
+    for n in range(300):
+        press = copy.deepcopy(payload)
+        press["msgid"] = str(int(payload["msgid"]) + n)
+        press["time"] = payload["time"] + 86_400_000 + 1000 * n  # a day ahead
+        deliver(coordinator, monkeypatch, press, timedelta(days=-1))
+
+    assert len(fired_types(coordinator)) == 300
+    assert len(coordinator._press_events) <= 257
+    newest = coordinator._mqtt_contact_identity(DeviceEvent.from_payload(press))
+    assert newest in coordinator._press_events
 
 
 @pytest.mark.parametrize("missing", [("time", "msgid"), ("time",), ("msgid",)])

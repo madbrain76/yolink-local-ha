@@ -9,7 +9,7 @@ import importlib.util
 import json
 import os
 import sys
-import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -103,14 +103,21 @@ def extract_motion(state: dict[str, Any]) -> str | None:
 
 
 def classify_button_event(
-    event_name: Any, event_data: Any, button_count: int
+    payload: Any, button_count: int, received_at: datetime
 ) -> tuple[bool, str]:
-    """Judge a SmartRemoter packet as the integration does.
+    """Judge a SmartRemoter MQTT packet as the integration does.
 
     Returns whether the integration would fire it as a press, and a line
-    describing it. Only a StatusChange whose press the integration's decoder
-    accepts for this model counts; anything else is reported, never detected.
+    describing it. It counts only if it is a StatusChange whose press the
+    integration's decoder accepts for this model, carries the hub's time and
+    msgid, and is within the integration's delivery delay limit. Anything else
+    is reported, never detected. The script stops at the first press, so it
+    does not track replays of an earlier one.
     """
+    if not isinstance(payload, dict):
+        return False, f"NOT A PRESS: {payload!r}"
+    event_name = payload.get("event")
+    event_data = payload.get("data")
     press = event_data.get("event") if isinstance(event_data, dict) else None
     if (
         not isinstance(event_name, str)
@@ -120,7 +127,19 @@ def classify_button_event(
     trigger_types = yolocal_const.smart_remoter_trigger_types(event_data, button_count)
     if not trigger_types:
         return False, f"REJECTED (the integration ignores it): {event_name}: {press!r}"
-    return True, f"PRESS DETECTED: {', '.join(trigger_types)} ({event_name}: {press!r})"
+    sent_at = yolocal_const.mqtt_packet_time(payload)
+    if sent_at is None:
+        return False, f"REJECTED (no usable hub time): {payload.get('time')!r}"
+    if yolocal_const.mqtt_packet_msgid(payload) is None:
+        return False, f"REJECTED (no usable msgid): {payload.get('msgid')!r}"
+    # Positive: the hub stamped it before this machine got it.
+    age = (received_at - sent_at).total_seconds()
+    if received_at - sent_at > yolocal_const.MQTT_EVENT_MAX_DELAY:
+        return False, f"REJECTED (delayed: received {age:+.3f} s after hub time)"
+    return True, (
+        f"PRESS DETECTED: {', '.join(trigger_types)} ({event_name}: {press!r}; "
+        f"received {age:+.3f} s after hub time)"
+    )
 
 
 def diff_states(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
@@ -369,18 +388,10 @@ async def run(args: argparse.Namespace) -> int:
                 return
 
             if kind == "button":
-                received_ms = time.time() * 1000
-                hub_ms = payload.get("time")
-                if isinstance(hub_ms, (int, float)) and not isinstance(hub_ms, bool):
-                    # Positive: the hub stamped it before this machine got it.
-                    timing = f"local receipt - hub time = {(received_ms - hub_ms) / 1000:+.3f} s"
-                else:
-                    timing = "no hub time in payload"
                 is_press, description = classify_button_event(
-                    payload.get("event"), event_data, button_count
+                    payload, button_count, datetime.now(UTC)
                 )
                 print(description)
-                print(f"  {timing}")
                 if is_press:
                     loop.call_soon_threadsafe(done.set)
                 return

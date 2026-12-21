@@ -372,9 +372,6 @@ def _install_homeassistant_stubs() -> None:
     trigger_helper.TriggerActionType = object
     trigger_helper.TriggerInfo = dict
 
-    typing_helper = ModuleType("homeassistant.helpers.typing")
-    typing_helper.ConfigType = dict
-
     recorder_helper = ModuleType("homeassistant.helpers.recorder")
     recorder_helper.DATA_INSTANCE = "recorder_instance"
 
@@ -632,7 +629,6 @@ def _install_homeassistant_stubs() -> None:
     sys.modules["homeassistant.helpers.entity_registry"] = entity_registry
     sys.modules["homeassistant.helpers.recorder"] = recorder_helper
     sys.modules["homeassistant.helpers.trigger"] = trigger_helper
-    sys.modules["homeassistant.helpers.typing"] = typing_helper
     sys.modules["homeassistant.helpers.storage"] = storage
     sys.modules["homeassistant.util"] = util
     sys.modules["homeassistant.util.dt"] = dt

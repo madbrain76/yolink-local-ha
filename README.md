@@ -116,7 +116,7 @@ A press is a command rather than a state, so:
 - Like any other MQTT report, a press that the hub stamped more than 30 minutes before Home Assistant receives it is dropped. As with the cloud integration, presses have no tighter age limit.
 - A report naming a button the remote's model doesn't have is dropped entirely.
 - A press whose MQTT report lacks the hub's `time` or `msgid` is dropped and logged, because without them neither its age nor a repeat of it can be recognized.
-- A press heard before the remote's button entities are listening, for example during startup or a reload, does not fire. A copy of it arriving once they are listening still can. Button entities you have disabled are not waited for, so device triggers keep working without them.
+- A press heard before the pressed button's entity is listening, for example during startup or a reload, does not fire. A copy of it arriving once that entity is listening still can. Other buttons on the remote are not held up. Button entities you have disabled are not waited for, so device triggers keep working without them.
 - A press delivered by both hub interfaces, or replayed after a reconnect or restart, fires only once, except in the case of a Home Assistant crash within about a second of the press.
 
 ## Prerequisites

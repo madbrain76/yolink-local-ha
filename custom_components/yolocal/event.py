@@ -309,8 +309,8 @@ class YoLocalButtonEvent(YoLocalEntity, EventEntity):
         self.async_on_remove(
             self.hass.bus.async_listen(EVENT_BUTTON, self._handle_press)
         )
-        # Until every enabled button is listening, the coordinator leaves
-        # presses unclaimed so that a later copy can still be delivered.
+        # Until this button is listening, the coordinator leaves presses of it
+        # unclaimed so that a later copy can still be delivered.
         self.coordinator.async_set_button_listening(self.unique_id, True)
         self.async_on_remove(
             partial(self.coordinator.async_set_button_listening, self.unique_id, False)
