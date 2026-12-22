@@ -32,6 +32,7 @@ from custom_components.yolocal.number import (
 )
 from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
+    YoLocalWaterFlowRateSensor,
     YoLocalWaterMeterReadingSensor,
     build_sensor_entities,
     water_meter_volume,
@@ -133,6 +134,67 @@ def test_ys5018_flow_reports_replay(monkeypatch) -> None:
     _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0010.json")
     assert values() == pytest.approx((259866.4, 2.0, 464.1))
     assert f"{device.device_id}_dailyUsage_times" not in readings
+
+
+def _flow_rate_sensors(coordinator, device) -> list[YoLocalWaterFlowRateSensor]:
+    """Return the flow rate sensors built for a device."""
+    return [
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterFlowRateSensor)
+    ]
+
+
+def test_ys5018_flow_rate_replay(monkeypatch) -> None:
+    """The flow rate counts 0.1 L/min: 32 is 3.2 L/min."""
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
+    )
+    coordinator._devices[device.device_id] = device
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
+    [rate] = _flow_rate_sensors(coordinator, device)
+    assert rate.unique_id == f"{device.device_id}_flowRate"
+    assert rate.native_value == 0
+
+    for name, expected in (
+        ("mqtt_0003.json", 3.2),
+        ("mqtt_0004.json", 0),
+        ("mqtt_0006.json", 2.9),
+        ("mqtt_0010.json", 0),
+    ):
+        _replay_flowsmart_report(coordinator, monkeypatch, name)
+        assert rate.native_value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("model", ["YS5009-UC", None])
+def test_flow_rate_only_for_an_identified_ys5018(model: str | None) -> None:
+    """Other models have no confirmed flow rate."""
+    device = make_device(device_type="WaterMeterController", model=model)
+    assert _flow_rate_sensors(make_coordinator(), device) == []
+
+
+@pytest.mark.parametrize(
+    ("rate", "attributes", "expected"),
+    [
+        (32, {"meterStepFactor": 10, "meterUnit": 3}, 3.2),
+        (None, {"meterStepFactor": 10, "meterUnit": 3}, None),
+        (32, None, None),
+        # Not confirmed: another unit or step factor.
+        (32, {"meterStepFactor": 10, "meterUnit": 0}, None),
+        (32, {"meterStepFactor": 100, "meterUnit": 3}, None),
+    ],
+)
+def test_flow_rate_needs_a_rate_and_the_confirmed_setup(rate, attributes, expected) -> None:
+    """The flow rate is unknown unless its unit is confirmed."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {
+        "state": {"flowRate": rate, "attributes": attributes}
+    }
+    [sensor] = _flow_rate_sensors(coordinator, device)
+    assert sensor.native_value == (None if expected is None else pytest.approx(expected))
 
 
 def test_ys5018_http_read_matches_its_mqtt_report() -> None:
@@ -992,7 +1054,8 @@ def test_scan_that_identifies_a_ys5018_refreshes_its_readings_and_entities(monke
     assert removed == [f"{device_id}_dailyUsage_times"]
     assert alarms() == alarm_set
     # Entities that apply to both models are the same objects, never rebuilt.
-    assert len(added) == built
+    # Only the flow rate, which the unidentified meter has no unit for, is new.
+    assert [type(entity) for entity in added[built:]] == [YoLocalWaterFlowRateSensor]
     assert {f"{device_id}_meter", f"{device_id}_alarm_leak"} <= {
         entity.unique_id for entity in added if entity.unique_id not in removed
     }

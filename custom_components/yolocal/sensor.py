@@ -10,7 +10,13 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfPower, UnitOfTemperature, UnitOfVolume
+from homeassistant.const import (
+    PERCENTAGE,
+    UnitOfPower,
+    UnitOfTemperature,
+    UnitOfVolume,
+    UnitOfVolumeFlowRate,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -39,6 +45,11 @@ METER_UNIT_LITERS: dict[int, float] = {
 # WaterMeterController models that send dailyUsage as a bare count, so they have
 # no Daily usage count.
 BARE_DAILY_USAGE_MODELS = ("YS5018",)
+
+# The (meterUnit, meterStepFactor) for which the YS5018-UC flowRate is confirmed
+# to count 0.1 L/min (captures/devices/WaterMeterController-2). Whether it scales
+# with the meter unit is not known, so any other setup shows no value.
+FLOW_RATE_CONFIRMED_SETUP = (3, 10)
 
 
 def is_steps_per_unit_model(model: str | None) -> bool:
@@ -225,6 +236,8 @@ def build_sensor_entities(
             )
             if not (bare_daily_usage and key == "times")
         )
+        if is_steps_per_unit_model(device.model):
+            entities.append(YoLocalWaterFlowRateSensor(coordinator, device))
 
     return entities
 
@@ -330,6 +343,36 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
         return self.coordinator.settled_meter_volume(
             self._device.device_id, self._parent or self._key, value, volume
         )
+
+
+class YoLocalWaterFlowRateSensor(YoLocalEntity, SensorEntity):
+    """Current flow rate of a YS5018-UC."""
+
+    _attr_device_class = SensorDeviceClass.VOLUME_FLOW_RATE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfVolumeFlowRate.LITERS_PER_MINUTE
+    _attr_suggested_display_precision = 2
+    _attr_name = "Flow rate"
+
+    def __init__(self, coordinator: YoLocalCoordinator, device) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"{device.device_id}_flowRate"
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the flow rate, only for the meter setup its unit is known for."""
+        rate = self.state_value("flowRate")
+        attributes = self.state_value("attributes", fallback=True)
+        if (
+            not isinstance(rate, (int, float))
+            or isinstance(rate, bool)
+            or not isinstance(attributes, dict)
+            or (attributes.get("meterUnit"), attributes.get("meterStepFactor"))
+            != FLOW_RATE_CONFIRMED_SETUP
+        ):
+            return None
+        return rate / 10
 
 
 class YoLocalLockOpenRemindSensor(YoLocalEntity, SensorEntity):
