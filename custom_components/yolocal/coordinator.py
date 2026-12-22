@@ -45,7 +45,9 @@ type DeviceEventListener = Callable[[str, dict[str, Any]], None]
 
 # Device types whose HTTP getState payload is shaped like their MQTT reports
 # and is therefore normalized through the MQTT path.
-FLAT_HTTP_STATE_DEVICE_TYPES = frozenset({"WaterMeterController", LOCK_V2_DEVICE_TYPE})
+FLAT_HTTP_STATE_DEVICE_TYPES = frozenset(
+    {"Outlet", "WaterMeterController", LOCK_V2_DEVICE_TYPE}
+)
 
 TRANSIENT_DEVICE_UNREACHABLE = "000201"
 # Returned by LockV2 getState while it is still processing (seen in captures).
