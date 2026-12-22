@@ -66,24 +66,27 @@ class Rig:
 @pytest.fixture(autouse=True)
 def fast_timers(monkeypatch):
     """Shorten the waits."""
-    monkeypatch.setattr(switch_module, "REPORT_TIMEOUT", 0.02)
+    monkeypatch.setattr(switch_module, "READ_DELAY", 0.02)
     real_sleep = asyncio.sleep
     fake = SimpleNamespace(**{k: getattr(asyncio, k) for k in dir(asyncio)})
     fake.sleep = lambda delay: real_sleep(0.01 if delay >= 1 else delay)
     monkeypatch.setattr(coordinator_module, "asyncio", fake)
 
 
-def test_shows_request_at_once_and_does_not_read_back() -> None:
-    """The report confirms the command, so the outlet is never read."""
+def test_shows_request_at_once_and_reads_only_later() -> None:
+    """The report confirms the command; the read that brings the power comes later."""
 
     async def run() -> None:
         rig = Rig()
         await rig.entity.async_turn_on()
         assert rig.written == [True]
         rig.report("open")
-        await asyncio.sleep(0.05)
         assert rig.calls == ["open"]
         assert rig.entity._requested is None
+        assert rig.entity.is_on is True
+        rig.read_state = "open"
+        await asyncio.sleep(0.08)
+        assert rig.calls == ["open", "read"]
         assert rig.entity.is_on is True
 
     asyncio.run(run())
@@ -151,7 +154,8 @@ def test_busy_outlet_report_prevents_resend() -> None:
         await rig.entity.async_turn_on()
         assert rig.calls == ["open"]
         assert rig.entity.is_on is True
-        assert rig.entity._confirm_task is None
+        assert rig.entity._requested is None
+        await rig.entity.async_will_remove_from_hass()
 
     asyncio.run(run())
 

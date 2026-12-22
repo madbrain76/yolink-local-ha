@@ -72,7 +72,7 @@ This project includes additional entities and diagnostics, not available in the 
 Diagnostics entities listed as "bug" are being returned from the Yolink local API in JSON responses, but not actually applicable to the specific models. This integration merely exposes them. The values are bogus, and should be ignored.
 This bug would be best fixed by Yolink in their local API implementation, rather than manually blacklisted in this project.
 
-An outlet switch shows the requested state at once. The outlet's own report confirms it; if none arrives within 8 seconds, the state is read from the hub. A command that fails puts the previous state back.
+An outlet switch shows the requested state at once. The outlet's own report confirms it. About 8 seconds later the outlet is read once, which updates `Power` and the state if no report arrived. A command that fails puts the previous state back.
 
 Outlet `Power` is derived from the local API `power` field, which reports deciwatts on the tested YS6614-UC smart plug. The local API `watt` field was observed to remain at `0` and is not exposed.
 

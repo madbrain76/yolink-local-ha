@@ -21,9 +21,9 @@ from .entity import (
     refresh_when_missing,
 )
 
-# How long a switched outlet may take to report before its state is read instead.
-# A busy outlet reports about 5 s after the command.
-REPORT_TIMEOUT = 8.0
+# When to read a switched outlet: late enough for its report, which a busy outlet
+# sends about 5 s after the command, and for a next command to go out first.
+READ_DELAY = 8.0
 
 
 async def async_setup_entry(
@@ -98,7 +98,8 @@ class YoLocalSwitch(YoLocalEntity, SwitchEntity):
 
         Reading the state back straight after the command would keep the outlet
         busy for about 5 s and delay the next command, so its own MQTT report
-        confirms the switch. The state is read only if no report arrives.
+        confirms the switch. One read follows later: it brings the power reading,
+        which that report leaves out, and the state if no report arrived.
         """
         self._cancel_confirm()
         unconfirmed = self._requested is not None
@@ -121,25 +122,25 @@ class YoLocalSwitch(YoLocalEntity, SwitchEntity):
                     # the outlet has not reported either.
                     self._start_confirm()
             raise
-        if self._command is command and self._requested is not None:
+        if self._command is command:
             self._start_confirm()
 
     def _start_confirm(self) -> None:
-        """Read the outlet later, unless its report comes first."""
+        """Read the outlet later, unless a newer command comes first."""
         self._confirm_task = self.coordinator.hass.async_create_background_task(
             self._async_confirm(), f"yolocal confirm {self._device.device_id}"
         )
 
     async def _async_confirm(self) -> None:
-        """Read the real state when the outlet has not reported in time."""
-        await asyncio.sleep(REPORT_TIMEOUT)
+        """Read the outlet's state and power once it has settled."""
+        await asyncio.sleep(READ_DELAY)
         await self.coordinator.async_read_back(self._device.device_id)
         self._requested = None
         self._confirm_task = None
         self.async_write_ha_state()
 
     def _cancel_confirm(self) -> None:
-        """Stop waiting for the report of an earlier command."""
+        """Drop the read that was to follow an earlier command."""
         if self._confirm_task is not None:
             self._confirm_task.cancel()
             self._confirm_task = None
@@ -167,7 +168,6 @@ class YoLocalSwitch(YoLocalEntity, SwitchEntity):
             return
         if (state == "open") == self._requested:
             self._requested = None
-            self._cancel_confirm()
             self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
