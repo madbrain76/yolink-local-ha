@@ -42,7 +42,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | LockV2 | Lock, Event, Binary Sensor, Number, Select, Switch, Sensor | Lock/unlock with who operated it, activity events, doorbell (YS7616-UC only), built-in door sensor (YS7618-UC only), lock settings, user and PIN management actions, battery | YS7618-UC, YS7616-UC |
 | Manipulator | Valve, Sensor | Open/closed control, battery | YS4909-UC
 | MotionSensor | Binary Sensor | Motion detected, battery | YS7804-UC
-| Outlet | Switch, Sensor | On/off state, power | YS6614-UC
+| Outlet | Switch, Sensor | On/off state, power, energy | YS6614-UC
 | TempSensor | Sensor | Temperature, battery | YS8004-UC
 | THSensor | Sensor | Temperature, humidity, battery | YS8003-UC, YS8005-UC, YS8007-UC
 | TiltSensor | Binary Sensor | Open/closed state, battery | YS7706-UC
@@ -60,7 +60,7 @@ This project includes additional entities and diagnostics, not available in the 
 - LockV2: `Activity` and `Doorbell` events, `Door` (models with a door sensor), `Auto-lock delay`, `Sound level`, `Door handing`, `Set button`, `Open remind delay`
 - LeakSensor: `Detector error`, `Device temperature`, `Freeze error`, `Reminder`
 - MotionSensor : `Alert interval`, `Device temperature`, `LED alarm`, `No-motion delay`, `Sensitivity`
-- Outlet: `Power`
+- Outlet: `Power`, `Energy`
 - TempSensor : `Continuous alert interval`, `High humidity` (bug), `High temperature`, `Low humidity` (bug), `Low temperature`, `Temperature correction`
 - THSensor 8003 : `Continuous alert interval`, `High humidity`, `High temperature`, `Humidity correction`, `LCD temperature unit`, `Low humidity`, `Low temperature`, `Temperature correction`
 - THSensor 8005 : `Continuous alert interval`, `High humidity`, `High temperature`, `Humidity correction`, `Humidity max threshold`, `Humidity min threshold`, `LCD temperature unit` (bug), `Low humidity`, `Low temperature`, `Temperature correction`, `Temperature max threshold`, `Temperature min threshold`
@@ -71,7 +71,7 @@ This project includes additional entities and diagnostics, not available in the 
 Diagnostics entities listed as "bug" are being returned from the Yolink local API in JSON responses, but not actually applicable to the specific models. This integration merely exposes them. The values are bogus, and should be ignored.
 This bug would be best fixed by Yolink in their local API implementation, rather than manually blacklisted in this project.
 
-Outlet `Power` is derived from the local API `power` field, which reports deciwatts on the tested YS6614-UC smart plug. The local API `watt` field was observed to remain at `0` and is not exposed.
+Outlet `Power` is derived from the local API `power` field, which reports deciwatts on the tested YS6614-UC smart plug. `Energy` is the outlet's own counter, read from the `watt` field, which despite its name counts hundredths of a kWh (`351` is 3.51 kWh). It can be used in the energy dashboard. The counter can restart at `0`, which Home Assistant treats as a new cycle.
 
 GarageDoor controllers only pulse the opener's relay and report no door position, and the local API doesn't report which sensor is paired with them in the YoLink app. So the integration exposes a `Toggle` button: each press sends one `GarageDoor.toggle`, which is never retried, and a press while one is still being sent is ignored. A pulse can start, stop or reverse the door depending on the opener, so anything built on this button, such as a cover combined with a door sensor, has to make sure it never sends a second pulse before the sensor has reported the result of the first.
 

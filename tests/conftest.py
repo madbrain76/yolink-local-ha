@@ -414,6 +414,7 @@ def _install_homeassistant_stubs() -> None:
 
     class SensorDeviceClass:
         BATTERY = "battery"
+        ENERGY = "energy"
         POWER = "power"
         TIMESTAMP = "timestamp"
         TEMPERATURE = "temperature"
@@ -532,6 +533,9 @@ def _install_homeassistant_stubs() -> None:
     class UnitOfTemperature:
         CELSIUS = "C"
 
+    class UnitOfEnergy:
+        KILO_WATT_HOUR = "kWh"
+
     class UnitOfPower:
         WATT = "W"
 
@@ -539,6 +543,7 @@ def _install_homeassistant_stubs() -> None:
         LITERS = "L"
 
     const.UnitOfTemperature = UnitOfTemperature
+    const.UnitOfEnergy = UnitOfEnergy
     const.UnitOfPower = UnitOfPower
     const.UnitOfVolume = UnitOfVolume
 
