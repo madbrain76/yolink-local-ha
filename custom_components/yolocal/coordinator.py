@@ -1886,6 +1886,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         event_state = event_data.get("state")
         if isinstance(event_state, dict):
             nested_state.update(event_state)
+            wrapped = nested_state.get("state")
+            if device.device_type == "WaterMeterController" and isinstance(wrapped, dict):
+                # The hub can answer getState for a battery valve from its report
+                # cache, with the whole report one level down inside `state`.
+                del nested_state["state"]
+                nested_state.update(wrapped)
         elif event_state is not None:
             nested_state["state"] = event_state
 
