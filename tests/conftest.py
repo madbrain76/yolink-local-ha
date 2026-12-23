@@ -228,6 +228,9 @@ def _install_homeassistant_stubs() -> None:
             # Like Home Assistant: called back, in order, when removed.
             self.__dict__.setdefault("_on_remove", []).append(func)
 
+        async def async_will_remove_from_hass(self) -> None:
+            return None
+
     update_coordinator.DataUpdateCoordinator = DataUpdateCoordinator
     update_coordinator.CoordinatorEntity = CoordinatorEntity
 

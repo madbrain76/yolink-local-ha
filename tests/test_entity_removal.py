@@ -6,7 +6,12 @@ import asyncio
 from types import SimpleNamespace
 
 from homeassistant.helpers import entity_registry as er
-from yolink_test_helpers import make_coordinator, make_device, make_device_id
+from yolink_test_helpers import (
+    make_coordinator,
+    make_device,
+    make_device_id,
+    refresh_states,
+)
 
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.const import DOMAIN
@@ -132,6 +137,14 @@ def test_sensor_setup_clears_statistics_for_all_retired_battery_rows() -> None:
             config_entry_id="entry",
         )
 
+    async def get_state(device: Device) -> dict[str, object]:
+        # Reads that show the outlets report no battery and the sensor one.
+        if device.device_type == "Outlet":
+            return {"online": True, "state": "open"}
+        return {"online": True, "state": {"battery": 4, "temperature": 20.5}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state)
+    asyncio.run(refresh_states(coordinator))
     asyncio.run(async_setup_sensor_entry(hass, entry, lambda _entities: None))
 
     retired = ["sensor.outlet_1_battery", "sensor.outlet_2_battery"]
@@ -161,7 +174,7 @@ def test_retired_battery_row_also_clears_statistics() -> None:
         return {"online": True, "state": "open"}
 
     coordinator._client = SimpleNamespace(get_state=bare_state)
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert recorder.cleared == [["sensor.theater_pdu_battery"]]
 

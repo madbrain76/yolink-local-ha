@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import aiohttp
@@ -14,6 +16,24 @@ from .device import Device
 
 READ_REQUEST_RETRY_ATTEMPTS = 3
 TRANSPORT_RETRY_DELAY = 1.0
+
+_request_listener: ContextVar[Callable[[], None] | None] = ContextVar(
+    "yolocal_request_listener", default=None
+)
+
+
+@contextmanager
+def notify_requests(listener: Callable[[], None]) -> Iterator[None]:
+    """Call ``listener`` right before each HTTP request sent in this context.
+
+    One client call can send several requests, because reads are retried after
+    transport errors. The caller learns when the one that was answered went out.
+    """
+    token = _request_listener.set(listener)
+    try:
+        yield
+    finally:
+        _request_listener.reset(token)
 
 
 class ApiError(Exception):
@@ -136,6 +156,8 @@ class YoLinkClient:
                 "Authorization": f"Bearer {token}",
             }
 
+            if (listener := _request_listener.get()) is not None:
+                listener()
             # Redirects can replay a non-idempotent device command.
             try:
                 async with self._session.post(

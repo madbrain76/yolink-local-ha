@@ -1,0 +1,29 @@
+{
+  "captured_at": "2026-12-23T16:59:34.096000+00:00",
+  "device_id": "WaterMeterController-1",
+  "device_name": "WaterMeterController-1",
+  "display_type": "WaterMeterController",
+  "mqtt_payload": {
+    "data": {
+      "attributes": {
+        "autoCloseValve": {
+          "leakDetection": false,
+          "overrunAmount24H": false,
+          "overrunDurationOnce": false,
+          "overrunTimes24H": false
+        },
+        "meterInitValue": 354419,
+        "meterStepFactor": 1117,
+        "meterUnit": 3,
+        "overrunAmount24H": 10167,
+        "overrunDurationOnce": 180,
+        "overrunTimes24H": 0,
+        "screenMeterUnit": 0
+      }
+    },
+    "deviceId": "WaterMeterController-1",
+    "event": "WaterMeterController.setMeterAttributes",
+    "time": 1798045174092
+  },
+  "raw_type": "WaterMeterController"
+}
