@@ -242,12 +242,19 @@ def test_in_session_pruning_clears_statistics(monkeypatch) -> None:
     for entity in added:
         if isinstance(entity, YoLocalBatterySensor):
             entity.entity_id = "sensor.plug_battery"
+            er.async_get(None).entities["sensor.plug_battery"] = SimpleNamespace(
+                entity_id="sensor.plug_battery",
+                platform=DOMAIN,
+                unique_id=entity.unique_id,
+                config_entry_id="entry",
+            )
 
     coordinator._battery_device_ids.clear()
     assert listeners
     listeners[0]()  # type: ignore[operator]
     for coro in pending:
         asyncio.run(coro)
+    er.async_get(None).entities.pop("sensor.plug_battery")
 
     assert recorder.cleared == [["sensor.plug_battery"]]
 

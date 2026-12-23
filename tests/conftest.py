@@ -434,6 +434,7 @@ def _install_homeassistant_stubs() -> None:
     class SensorDeviceClass:
         BATTERY = "battery"
         POWER = "power"
+        VOLUME_FLOW_RATE = "volume_flow_rate"
         TIMESTAMP = "timestamp"
         TEMPERATURE = "temperature"
         HUMIDITY = "humidity"
@@ -602,12 +603,16 @@ def _install_homeassistant_stubs() -> None:
     class UnitOfPower:
         WATT = "W"
 
+    class UnitOfVolumeFlowRate:
+        LITERS_PER_MINUTE = "L/min"
+
     class UnitOfVolume:
         LITERS = "L"
 
     const.UnitOfTemperature = UnitOfTemperature
     const.UnitOfPower = UnitOfPower
     const.UnitOfVolume = UnitOfVolume
+    const.UnitOfVolumeFlowRate = UnitOfVolumeFlowRate
 
     homeassistant.core = core
     homeassistant.config_entries = config_entries

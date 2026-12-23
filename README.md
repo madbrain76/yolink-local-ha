@@ -47,7 +47,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | TempSensor | Sensor | Temperature, battery | YS8004-UC
 | THSensor | Sensor | Temperature, humidity, battery | YS8003-UC, YS8005-UC, YS8007-UC
 | TiltSensor | Binary Sensor | Open/closed state, battery | YS7706-UC
-| WaterMeterController | Valve, Binary Sensor, Sensor | Valve control, water flow, alarms, meter and usage readings, battery | YS5009-UC
+| WaterMeterController | Valve, Binary Sensor, Sensor | Valve control, water flow, alarms, meter and usage readings, battery | YS5009-UC, YS5018-UC
 
 Additional device types can be added -- contributions welcome.
 
@@ -67,7 +67,7 @@ This project includes additional entities and diagnostics, not available in the 
 - THSensor 8005 : `Continuous alert interval`, `High humidity`, `High temperature`, `Humidity correction`, `Humidity max threshold`, `Humidity min threshold`, `LCD temperature unit` (bug), `Low humidity`, `Low temperature`, `Temperature correction`, `Temperature max threshold`, `Temperature min threshold`
 - THSensor/TempSensor models that report `recordInterval`: `Record interval`
 - TiltSensor: `Alert interval`, `Delay`, `Open remind delay`
-- WaterMeterController: `Water flowing`, `Leak alarm`, `Daily amount alarm`, `Duration alarm`, `Daily usage count alarm`, `Reminder alarm`, `Valve error`, `Meter reading`, `Daily usage`, `Daily usage count`, `Recent usage`, `Recent usage duration`
+- WaterMeterController: `Water flowing`, `Leak alarm`, `Daily amount alarm`, `Duration alarm`, `Daily usage count alarm`, `Reminder alarm`, `Valve error`, `Meter reading`, `Daily usage`, `Daily usage count`, `Recent usage`, `Recent usage duration`, `Flow rate` (YS5018-UC)
 
 Diagnostics entities listed as "bug" are being returned from the Yolink local API in JSON responses, but not actually applicable to the specific models. This integration merely exposes them. The values are bogus, and should be ignored.
 This bug would be best fixed by Yolink in their local API implementation, rather than manually blacklisted in this project.
@@ -95,7 +95,9 @@ If a credential write is reported as unconfirmed, check the lock before retrying
 
 On the tested YS7618-UC, the hub sometimes returned `000201` after storing a time-range temporary code. Deletion also returned `000201` and left the codes on the lock, so time-range code deletion is not verified on that model. Verify the result by listing temporary codes with their values masked. The integration does not resend an unconfirmed credential write. To troubleshoot an unconfirmed add, temporarily enable debug logging for `custom_components.yolocal.lock_users`: it reports the pre-add and post-timeout credential read outcomes without including credential values or schedules. Review logs for secrets before sharing them.
 
-WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes.
+WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes. The YS5009-UC's `meterStepFactor` is a scaled step size (`raw × factor / 100000`). The YS5018-UC reports steps per `meterUnit` (`raw / factor`), the same conversion the YoLink cloud integration uses; its readings are converted to liters from gallons, hundred cubic feet or cubic meters as `meterUnit` says, and show no value for an unknown unit. Other named models keep the YS5009-UC conversion, as in earlier releases: no report shows it to be wrong for them, and showing no value would remove readings that work today. A model gets its own conversion once captures confirm it, so please open an issue with a capture if yours reads wrong. The YS5018-UC's `Flow rate` is confirmed only for a meter that counts tenths of a liter (`meterUnit` 3, `meterStepFactor` 10) and shows no value for any other setup. The meter reports it when flow starts and stops; in between it changes only with the 5-minute poll. If a YS5018-UC's unit or step factor changes while a count stays the same, its volume is kept until the count changes, also across a restart. A meter whose model the hub has not named yet shows no `Meter reading`, `Daily usage` or `Recent usage` volume until it does, and logs a warning once; a model named once is remembered across restarts. On the YS5018-UC, only `Leak alarm` and `Reminder alarm` have values for now; its other alarm entities show unknown.
+
+Upgrading a YS5018-UC from an earlier release: Meter reading and Recent usage were 1000x too small before, and Daily usage showed no value. The first corrected Meter reading is a large jump, which Home Assistant's long-term statistics record once as usage (on the Energy dashboard's water graph too); adjust that hour's sum in the statistics tools if it matters to you. Daily usage starts from its first value, so it causes no jump.
 
 The THSensor `Continuous alert interval` diagnostic (previously named `Reporting interval`) controls repeated alerts. The separate `Record interval` diagnostic shows the configured sampling interval, in minutes, when the device supplies it. Existing alert-interval entity IDs are preserved.
 
