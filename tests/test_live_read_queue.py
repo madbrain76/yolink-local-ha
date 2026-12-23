@@ -2414,6 +2414,50 @@ def test_reply_fills_a_setting_that_a_later_partial_update_dropped(monkeypatch) 
     assert nested["attributes"] == {"meterStepFactor": 10, "alertInterval": 5}
 
 
+@pytest.mark.parametrize(
+    ("reported", "expected_commands"), [("before the command", 2), ("after the command", 1)]
+)
+def test_check_read_answered_from_an_older_report_confirms_nothing(
+    monkeypatch, reported: str, expected_commands: int
+) -> None:
+    """The hub can answer for a YS5009-UC from the last report it has.
+
+    Replays WaterMeterController-1/http_cached_state.json (valve open). Its report
+    time tells whether it says anything about an "open" that timed out.
+    """
+    capture = json.loads(
+        (CAPTURES / "WaterMeterController-1/http_cached_state.json").read_text()
+    )
+    reply = capture["response"]["data"]
+    now = datetime.fromisoformat(reply["reportAt"]) + timedelta(hours=2)
+    _pin_clock(monkeypatch, now)
+    if reported == "after the command":
+        reply["reportAt"] = (now + timedelta(seconds=2)).isoformat()
+    coordinator = make_coordinator()
+    valve = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[valve.device_id] = valve
+    coordinator._states[valve.device_id] = {"online": True, "state": {"valve": "close"}}
+    commands: list[dict] = []
+
+    async def set_state(_device: Device, params: dict) -> dict:
+        commands.append(params)
+        if len(commands) == 1:
+            raise TimeoutError
+        return {}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        return reply
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, set_state=set_state, switch_host=lambda: None, host="127.0.0.1"
+    )
+    asyncio.run(
+        coordinator._async_send_command_with_transport_recovery(valve, {"valve": "open"})
+    )
+
+    assert commands == [{"valve": "open"}] * expected_commands
+
+
 # --- Every request is ordered by its own send time ---------------------------
 
 

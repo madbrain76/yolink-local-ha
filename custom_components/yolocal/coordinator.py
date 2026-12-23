@@ -75,10 +75,11 @@ STALE_REPORT_AGE = timedelta(hours=12)
 # recently stays available through such a poll.
 LOCK_OFFLINE_GRACE = timedelta(minutes=30)
 # Device types whose getState the hub answers by querying the device over the
-# radio instead of from its report cache. Such a query can time out (000201)
-# while the device is fine and still reporting, so a failed read marks one of
-# these offline only after this much silence. Battery valves report only every
-# few hours, so for them a failed read never shortens STALE_REPORT_AGE.
+# radio. Such a query can time out (000201) while the device is fine and still
+# reporting, so a failed read marks one of these offline only after this much
+# silence. Battery valves report only every few hours, so for them a failed read
+# never shortens STALE_REPORT_AGE. For a YS5009-UC the hub can also answer from
+# its report cache; that reply carries the report's own time (reportAt).
 LIVE_READ_OFFLINE_GRACE: dict[str, timedelta] = {
     "Outlet": timedelta(minutes=30),
     "WaterMeterController": STALE_REPORT_AGE,
@@ -281,7 +282,8 @@ class _CommandEvidence:
     ``after`` is the place in the send order of the command's latest setState
     attempt: a read sent before it can still answer afterwards, with the state
     from before the attempt, so only replies to reads with a later
-    ``_ReadTicket.sequence`` count. ``confirmed`` is set once a single report
+    ``_ReadTicket.sequence`` count. ``sent_at`` is that attempt's wall-clock
+    time: the hub can answer a read from an older report. ``confirmed`` is set once a single report
     from after the attempt shows the command's values (see
     ``_note_command_evidence``), never from older cached values that an
     unrelated update (power only, say) left in place. Each attempt starts
@@ -292,6 +294,7 @@ class _CommandEvidence:
 
     after: int
     params: dict[str, Any]
+    sent_at: datetime
     confirmed: bool = False
     superseded: bool = False
 
@@ -1489,7 +1492,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         It counts only if it shows the device after a command's latest setState
         attempt was sent: the reply to a read sent after the attempt (``read``),
         or an MQTT report other than a getState echo, as it is applied. A reply
-        whose report time is older than the cached state does not count. Neither
+        whose report time is older than the cached state, or than the attempt,
+        does not count: the hub answered it from its report cache. Neither
         does one for a field that an MQTT report set while the read was in
         flight: that report is newer and has already been judged on its own. A
         read echo is no such report, so the reply it repeats still counts.
@@ -1499,9 +1503,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         again would undo that change.
         """
         newer = set() if read is None else self._newer_reported_fields(read, payload)
+        reported_at = None if read is None else _parse_timestamp(payload.get("reportAt"))
         for evidence in self._command_evidence.get(device_id, ()):
             if read is not None and (
                 read.sequence <= evidence.after
+                or (reported_at is not None and reported_at < evidence.sent_at)
                 or any(_touches(path, newer) for path in _reported_fields(evidence.params))
             ):
                 continue
@@ -1698,6 +1704,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         for attempt in range(1, attempts + 1):
             if evidence is not None:
                 evidence.after = next(self._send_order)
+                evidence.sent_at = dt_util.utcnow()
                 evidence.confirmed = False
             try:
                 return await self._client.set_state(device, params)
@@ -1737,7 +1744,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         device_id = device.device_id
         generation = self._device_generations.get(device_id, 0)
-        evidence = _CommandEvidence(after=next(self._send_order), params=params)
+        evidence = _CommandEvidence(
+            after=next(self._send_order), params=params, sent_at=dt_util.utcnow()
+        )
         pending = self._command_evidence.setdefault(device_id, [])
         for older in pending:
             if older.params.keys() & params.keys():
