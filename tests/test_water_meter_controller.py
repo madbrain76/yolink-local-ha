@@ -611,6 +611,7 @@ def test_changed_meter_unit_applies_from_the_next_count(monkeypatch) -> None:
     )
     coordinator._devices[device.device_id] = device
     _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx((259863.3, 461.0))
     coordinator._on_device_event(
         _flowsmart_event("mqtt_0001.json", {"attributes": {"meterUnit": 0}})
     )
@@ -639,6 +640,7 @@ def test_repeated_count_with_a_changed_unit_keeps_its_volume(monkeypatch) -> Non
     )
     coordinator._devices[device.device_id] = device
     _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
+    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx((259863.3, 461.0))
     capture = json.loads((CAPTURES / "WaterMeterController-2/mqtt_0001.json").read_text())
     payload = copy.deepcopy(capture["mqtt_payload"]["data"])
     payload["attributes"]["meterUnit"] = 0
@@ -650,27 +652,140 @@ def test_repeated_count_with_a_changed_unit_keeps_its_volume(monkeypatch) -> Non
         assert _flowsmart_meter_readings(coordinator, device) == pytest.approx((259863.3, 461.0))
 
 
-def test_identical_run_after_a_unit_change_uses_the_new_unit() -> None:
-    """The same usage count with a new meter count is a new run, not a repeat."""
+def test_unchanged_count_keeps_its_volume_across_a_restart(monkeypatch) -> None:
+    """A unit change before a restart doesn't turn the old count into usage after it.
+
+    The YS5018-UC reads 254,509.6 L, then a report changes only its unit. The
+    same report after the restart still reads 254,509.6 L. The next count uses
+    the new unit.
+    """
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    device_id = make_device_id("flowsmart-unit")
+    named = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
+    before = make_coordinator()
+    _start(before, [named])
+    meter = _meter_entity(before, device_id, capture)
+    assert meter.native_value == pytest.approx(254509.6)
+
+    capture["response"]["data"]["attributes"]["meterUnit"] = 0
+    before._states[device_id] = before._normalize_http_state(capture["response"]["data"], named)
+    assert meter.native_value == pytest.approx(254509.6)
+
+    after = make_coordinator()
+    after._contact_store.data = json.loads(json.dumps(before._contact_store.data))
+    _start(after, [named])
+    meter = _meter_entity(after, device_id, capture)
+    assert meter.native_value == pytest.approx(254509.6)
+
+    capture["response"]["data"]["state"]["meter"] = 672345
+    after._states[device_id] = after._normalize_http_state(capture["response"]["data"], named)
+    assert meter.native_value == pytest.approx(67234.5 * 3.785411784)
+
+
+def test_meter_added_back_after_a_removal_starts_with_the_current_unit() -> None:
+    """Removing a device deletes its entities and statistics, and its saved volume."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    device_id = make_device_id("flowsmart-readded")
+    named = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
     coordinator = make_coordinator()
-    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    _start(coordinator, [named])
+    assert _meter_entity(coordinator, device_id, capture).native_value == pytest.approx(254509.6)
+
+    capture["response"]["data"]["attributes"]["meterUnit"] = 0
+    for listed in ([], [named]):
+
+        async def get_devices(listed=listed) -> list[Device]:
+            return listed
+
+        async def get_state(_device: Device) -> dict[str, object]:
+            return capture["response"]["data"]
+
+        coordinator._client = SimpleNamespace(
+            get_devices=get_devices, get_state=get_state, host="127.0.0.1"
+        )
+        assert asyncio.run(coordinator._async_refresh_devices()) is True
+        while coordinator.hass._scheduled_coroutines:
+            coordinator.hass._scheduled_coroutines.pop().close()
+
+    assert device_id not in coordinator._contact_store.data["meter_volumes"]
+    meter = _meter_entity(coordinator, device_id, capture)
+    assert meter.native_value == pytest.approx(254509.6 * 3.785411784)
+
+
+@pytest.mark.parametrize("volumes", [None, [], {"meter": [1]}, {"meter": ["1", 2]}, "x"])
+def test_malformed_saved_volume_is_ignored(volumes: object) -> None:
+    """A damaged store entry costs only the saved volume, not the setup or the reading."""
+    capture = json.loads((CAPTURES / "WaterMeterController-2/http_initial.json").read_text())
+    device_id = make_device_id("flowsmart-damaged")
+    named = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
+    coordinator = make_coordinator()
+    coordinator._contact_store.data = {"meter_volumes": {device_id: volumes}}
+    _start(coordinator, [named])
+
+    meter = _meter_entity(coordinator, device_id, capture)
+    assert meter.native_value == pytest.approx(254509.6)
+
+
+def test_recent_usage_keeps_the_last_run_until_a_new_one_is_reported(monkeypatch) -> None:
+    """The meter already rises during a run, while recentUsage is still the last run.
+
+    Replays the end of one run (mqtt_0004), the start of the next (mqtt_0006) and
+    its end (mqtt_0010), with a simulated change to gallons in between.
+    """
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
+    )
     coordinator._devices[device.device_id] = device
-    for meter, unit in ((100, 3), (101, 0)):
+    [recent] = [
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if entity.unique_id == f"{device.device_id}_recentUsage_amount"
+    ]
+    volumes = []
+    for later_ms, (name, unit) in enumerate(
+        (("mqtt_0004.json", 3), ("mqtt_0006.json", 0), ("mqtt_0010.json", 0)), start=1
+    ):
+        capture = json.loads((CAPTURES / "WaterMeterController-2" / name).read_text())
+        now = datetime.fromisoformat(capture["captured_at"]).astimezone(UTC)
+        monkeypatch.setattr(
+            "custom_components.yolocal.coordinator.dt_util.utcnow", lambda now=now: now
+        )
+        data = capture["mqtt_payload"]["data"]
+        data["attributes"]["meterUnit"] = unit
+        coordinator._on_device_event(_flowsmart_event(name, data, later_ms=later_ms))
+        volumes.append(recent.native_value)
+
+    assert volumes == pytest.approx([1.1, 1.1, 2.0 * 3.785411784])
+
+
+def test_ys5009_factor_change_and_partial_attributes() -> None:
+    """The YS5009-UC always converts with the latest known step factor.
+
+    That is main's behaviour, including for an unchanged count. One difference is
+    intended: a StatusChange whose attributes leave the factor out, as captured
+    when the valve moves (WaterMeterController-1/mqtt_0001.json), keeps the known
+    factor. On main the readings turned unknown until the next full report.
+    """
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    report = json.loads((CAPTURES / "WaterMeterController-1/mqtt_0008.json").read_text())
+    valve_moved = json.loads((CAPTURES / "WaterMeterController-1/mqtt_0001.json").read_text())
+
+    def feed(data: dict) -> tuple[float, float]:
         coordinator._states[device.device_id] = coordinator._merge_state_payload(
             coordinator.get_state(device.device_id),
-            coordinator._normalize_http_state(
-                {
-                    "meter": meter,
-                    "dailyUsage": 1,
-                    "attributes": {"meterStepFactor": 10, "meterUnit": unit},
-                },
-                device,
-            ),
+            coordinator._normalize_mqtt_event(device, data),
         )
+        return _flowsmart_meter_readings(coordinator, device)
 
-    assert _flowsmart_meter_readings(coordinator, device) == pytest.approx(
-        (10.1 * 3.785411784, 0.1 * 3.785411784)
-    )
+    data = report["mqtt_payload"]["data"]
+    known = (2886895 * 1117 / 100000, 2088 * 1117 / 100000)
+    assert feed(data) == pytest.approx(known)
+    assert feed(valve_moved["mqtt_payload"]["data"]) == pytest.approx(known)
+    data["attributes"]["meterStepFactor"] = 2000
+    assert feed(data) == pytest.approx((2886895 * 2000 / 100000, 2088 * 2000 / 100000))
 
 
 @pytest.mark.parametrize(
@@ -680,24 +795,25 @@ def test_identical_run_after_a_unit_change_uses_the_new_unit() -> None:
         ({"meterStepFactor": 0, "meterUnit": 3}, {"meterStepFactor": 10}, 10.0),
         ({"meterStepFactor": 10, "meterUnit": 9}, {"meterUnit": 3}, 10.0),
         ({"meterStepFactor": 10}, {"meterUnit": 3}, 10.0),
-        # The unit comes with another factor: never convert with a mixed pair.
-        ({"meterStepFactor": 10}, {"meterStepFactor": 100, "meterUnit": 0}, None),
+        ({"meterStepFactor": 10}, {"meterStepFactor": 100, "meterUnit": 0}, 3.785411784),
     ],
 )
 def test_count_without_a_volume_takes_a_corrected_conversion(
-    first: dict, then: dict, expected: float | None
+    first: dict, then: dict, expected: float
 ) -> None:
-    """A count that never had a volume recovers when usable attributes arrive."""
+    """A count that never had a volume takes the first usable conversion."""
     coordinator = make_coordinator()
     device = make_device(device_type="WaterMeterController", model="YS5018-UC")
     coordinator._devices[device.device_id] = device
-    for data in ({"meter": 100, "attributes": first}, {"attributes": then}):
+    readings = []
+    for data in ({"meter": 100, "attributes": first}, {"meter": 100, "attributes": then}):
         coordinator._states[device.device_id] = coordinator._merge_state_payload(
             coordinator.get_state(device.device_id),
             coordinator._normalize_http_state(data, device),
         )
+        readings.append(_flowsmart_meter_readings(coordinator, device)[0])
 
-    assert _flowsmart_meter_readings(coordinator, device)[0] == expected
+    assert readings == [None, pytest.approx(expected)]
 
 
 @pytest.mark.parametrize("owner", ["reused by another integration", "other config entry"])

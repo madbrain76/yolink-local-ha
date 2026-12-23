@@ -155,11 +155,3 @@ GARAGE_DOOR_DEVICE_TYPES = frozenset({"GarageDoor"})
 # Smart locks whose getState nests lock/door under `state` and keeps battery,
 # attributes and alerts beside it (same shape as their MQTT reports).
 LOCK_V2_DEVICE_TYPE = "LockV2"
-
-# Liters per WaterMeterController meterUnit code (the codes yolink-api uses).
-METER_UNIT_LITERS: dict[int, float] = {
-    0: 3.785411784,  # US gallon
-    1: 2831.6846592,  # hundred cubic feet
-    2: 1000.0,  # cubic meter
-    3: 1.0,  # liter
-}

@@ -15,10 +15,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import LOCK_V2_DEVICE_TYPE, METER_UNIT_LITERS
+from .const import LOCK_V2_DEVICE_TYPE
 from .coordinator import (
     NO_BATTERY_SENTINEL,
-    WATER_METER_COUNT_CONVERSIONS,
     YoLocalCoordinator,
     device_contact_timestamp,
 )
@@ -30,6 +29,13 @@ METER_STEP_FACTOR_SCALE = 100_000
 # captures/devices/WaterMeterController-2; every other model keeps the scaled
 # step size (raw x factor / METER_STEP_FACTOR_SCALE) until captures show otherwise.
 STEPS_PER_UNIT_MODELS = ("YS5018",)
+# Liters per WaterMeterController meterUnit code (the codes yolink-api uses).
+METER_UNIT_LITERS: dict[int, float] = {
+    0: 3.785411784,  # US gallon
+    1: 2831.6846592,  # hundred cubic feet
+    2: 1000.0,  # cubic meter
+    3: 1.0,  # liter
+}
 # WaterMeterController models that send dailyUsage as a bare count, so they have
 # no Daily usage count.
 BARE_DAILY_USAGE_MODELS = ("YS5018",)
@@ -311,19 +317,18 @@ class YoLocalWaterMeterReadingSensor(YoLocalEntity, SensorEntity):
         if self._key not in {"meter", "amount"}:
             return value
 
-        # The attributes this count was reported under, not the latest ones: a
-        # unit or factor change must not turn an old count into a new volume.
-        conversions = self.state_value(WATER_METER_COUNT_CONVERSIONS) or {}
-        attributes = conversions.get(self._parent or self._key)
-        if attributes is None:
-            attributes = self.state_value("attributes", fallback=True)
-        if not isinstance(attributes, dict):
-            return None
-        factor = attributes.get("meterStepFactor")
+        attributes = self.state_value("attributes", fallback=True)
+        factor = attributes.get("meterStepFactor") if isinstance(attributes, dict) else None
         if not isinstance(factor, (int, float)) or isinstance(factor, bool):
-            return None
-        return water_meter_volume(
-            value, factor, self._model, attributes.get("meterUnit")
+            volume = None
+        else:
+            volume = water_meter_volume(
+                value, factor, self._model, attributes.get("meterUnit")
+            )
+        if not is_steps_per_unit_model(self._model):
+            return volume
+        return self.coordinator.settled_meter_volume(
+            self._device.device_id, self._parent or self._key, value, volume
         )
 
 
