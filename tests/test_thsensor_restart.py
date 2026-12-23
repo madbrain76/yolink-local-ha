@@ -68,7 +68,7 @@ def replay(coordinator, monkeypatch, name: str) -> None:
 def poll(coordinator, monkeypatch, when: str, get_state: dict) -> None:
     set_now(monkeypatch, when)
 
-    async def get_state_with_retry(_device):
+    async def get_state_with_retry(_device, **_kwargs):
         return copy.deepcopy(get_state)
 
     coordinator._async_get_state_with_retry = get_state_with_retry

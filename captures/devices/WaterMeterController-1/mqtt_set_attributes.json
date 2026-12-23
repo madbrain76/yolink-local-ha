@@ -1,0 +1,18 @@
+{
+  "captured_at": "2026-12-23T16:59:33.410000+00:00",
+  "device_id": "WaterMeterController-1",
+  "device_name": "WaterMeterController-1",
+  "display_type": "WaterMeterController",
+  "mqtt_payload": {
+    "data": {
+      "attributes": {
+        "alertInterval": 5,
+        "beep": false
+      }
+    },
+    "deviceId": "WaterMeterController-1",
+    "event": "WaterMeterController.setAttributes",
+    "time": 1798045173406
+  },
+  "raw_type": "WaterMeterController"
+}

@@ -10,6 +10,7 @@ from yolink_test_helpers import (
     make_coordinator,
     make_device,
     make_device_id,
+    refresh_states,
 )
 
 from custom_components.yolocal.api.client import ApiError
@@ -483,7 +484,7 @@ def test_polled_outlet_power_replaces_an_earlier_report() -> None:
         return {"state": "closed", "power": 0, "watt": 0, "version": "1404"}
 
     coordinator._client = SimpleNamespace(get_state=get_state)
-    coordinator._states = asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert power.native_value == 0
     assert YoLocalSwitch(coordinator, device).is_on is False

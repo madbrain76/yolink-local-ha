@@ -8,7 +8,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from yolink_test_helpers import make_coordinator, make_device, make_device_id
+from yolink_test_helpers import (
+    make_coordinator,
+    make_device,
+    make_device_id,
+    refresh_states,
+)
 
 from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
@@ -189,7 +194,7 @@ def test_water_meter_controller_000201_forces_offline_until_new_report() -> None
         if isinstance(entity, YoLocalWaterMeterReadingSensor) and entity._key == "meter"
     )
     battery = YoLocalBatterySensor(coordinator, device)
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[device.device_id]["online"] is False
     assert meter.available is False
     assert round(meter.native_value, 2) == 32246.62
@@ -238,7 +243,7 @@ def test_water_meter_http_snapshot_does_not_extend_inferred_contact() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     state = coordinator.get_state(device.device_id)
     assert state["lastContactAt"] == old_contact
@@ -341,7 +346,7 @@ def test_cached_getstate_reply_restores_meter_and_valve_after_a_restart() -> Non
         return capture["response"]["data"]
 
     coordinator._client = SimpleNamespace(get_state=get_state)
-    coordinator._states = asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert readings["meter"].native_value == 354419 * 1117 / 100000
     assert readings["dailyUsage_amount"].native_value == 0
