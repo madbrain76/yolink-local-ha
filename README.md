@@ -43,6 +43,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | Manipulator | Valve, Sensor | Open/closed control, battery | YS4909-UC
 | MotionSensor | Binary Sensor | Motion detected, battery | YS7804-UC
 | Outlet | Switch, Sensor | On/off state, power | YS6614-UC
+| SmartRemoter | Event, Device triggers, Sensor | Button short/long press, battery | YS3614-UC, YS3604-UC
 | TempSensor | Sensor | Temperature, battery | YS8004-UC
 | THSensor | Sensor | Temperature, humidity, battery | YS8003-UC, YS8005-UC, YS8007-UC
 | TiltSensor | Binary Sensor | Open/closed state, battery | YS7706-UC
@@ -99,6 +100,26 @@ WaterMeterController meter and usage readings are shown in liters. Recent usage 
 Upgrading a YS5018-UC from an earlier release: Meter reading and Recent usage were 1000x too small before, and Daily usage showed no value. The first corrected Meter reading is a large jump, which Home Assistant's long-term statistics record once as usage (on the Energy dashboard's water graph too); adjust that hour's sum in the statistics tools if it matters to you. Daily usage starts from its first value, so it causes no jump.
 
 The THSensor `Continuous alert interval` diagnostic (previously named `Reporting interval`) controls repeated alerts. The separate `Record interval` diagnostic shows the configured sampling interval, in minutes, when the device supplies it. Existing alert-interval entity IDs are preserved.
+
+## SmartRemoter (FlexFob) buttons
+
+As with the YoLink cloud integration, button presses are exposed as device triggers and as a bus event:
+
+- **Device triggers**: in the automation editor, choose Add trigger, then By type, then Device, then the remote, and a trigger such as `Button 1 short press` or `Button 2 long press`. The Mini FlexFob (YS3614-UC) offers buttons 1-2, with button 1 on top. The FlexFob (YS3604-UC) offers buttons 1-4, numbered on the fob. Other SmartRemoter models get no button triggers or entities, and their presses are ignored with a warning in the log; please open an issue with the model string so it can be added.
+- **Bus event**: each press fires `yolocal_event` with `device_id` (the Home Assistant device id), `type` (for example `button_1_short_press`) and `yolink_device_id`. This mirrors the cloud integration's `yolink_event`.
+
+In addition, this integration adds Home Assistant event entities, which the cloud integration does not have:
+
+- **Event entities**: each button is an event entity (for example `event.fob_button_1`) with event types `short_press` and `long_press`. These appear when you add a trigger By target and work with the Event received trigger. They ignore the 12-hour contact timeout and only become unavailable when the hub is unreachable, so the first press after a long silence is never ignored.
+
+A press is a command rather than a state, so:
+
+- Only `SmartRemoter.StatusChange` MQTT reports fire events. The remote also checks in about every four hours with a `SmartRemoter.Report` that repeats its last press, and `getState` always returns the last press. Neither fires an event.
+- Like any other MQTT report, a press that the hub stamped more than 30 minutes before Home Assistant receives it is dropped. As with the cloud integration, presses have no tighter age limit.
+- A report naming a button the remote's model doesn't have is dropped entirely.
+- A press whose MQTT report lacks the hub's `time` or `msgid` is dropped and logged, because without them neither its age nor a repeat of it can be recognized.
+- A press heard before the pressed button's entity is listening, for example during startup or a reload, does not fire. A copy of it arriving once that entity is listening still can. Other buttons on the remote are not held up. Button entities you have disabled are not waited for, so device triggers keep working without them.
+- A press delivered by both hub interfaces, or replayed after a reconnect or restart, fires only once, except in the case of a Home Assistant crash within about a second of the press.
 
 ## Prerequisites
 
@@ -214,6 +235,7 @@ The `tests/` folder includes standalone test and diagnostics scripts that are no
   - `tests/wait_for_tilt.sh`
   - `tests/wait_for_leak.sh`
   - `tests/wait_for_lock.sh`
+  - `tests/wait_for_button.sh` (SmartRemoter presses, with hub-to-local timing)
   - `tests/wait_for_any.sh` (generic, device-type agnostic)
   - `tests/list_yolink_devices.py`
   - `tests/list_yolink_device_types.py`
@@ -240,6 +262,7 @@ Required device serials for full live type coverage:
 - `YOLINK_TEMP_8004_SERIAL`
 - `YOLINK_TILT_7706_SERIAL`
 - `YOLINK_LOCK_MODEL_NUMBER_SERIAL`
+- `YOLINK_REMOTE_3614_SERIAL` (or `YOLINK_REMOTE_3604_SERIAL`)
 
 Optional:
 
@@ -261,6 +284,7 @@ export YOLINK_LEAK_7903_SERIAL=
 export YOLINK_TEMP_8004_SERIAL=
 export YOLINK_TILT_7706_SERIAL=
 export YOLINK_LOCK_MODEL_NUMBER_SERIAL=
+export YOLINK_REMOTE_3614_SERIAL=
 ```
 
 ### Run Test Scripts
@@ -282,6 +306,14 @@ Wait for TH unit change:
 ```bash
 ./tests/wait_for_th.sh --field unit --timeout 120
 ```
+
+Wait for a SmartRemoter button press:
+
+```bash
+./tests/wait_for_button.sh --timeout 120
+```
+
+This script uses the integration's own model table and press decoder, so it reports `PRESS DETECTED` only for a press the integration would fire. Other reports, and presses the integration rejects, are printed without ending the wait.
 
 Capture payloads for configured devices:
 

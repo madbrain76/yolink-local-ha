@@ -1,0 +1,58 @@
+{
+  "capture_kind": "post_mqtt",
+  "captured_at": "2026-12-19T22:33:39.266573+00:00",
+  "device_id": "SmartRemoter-2",
+  "device_name": "SmartRemoter-2",
+  "display_type": "SmartRemoter",
+  "env_name": "YOLINK_REMOTE_3604_SERIAL",
+  "mqtt_payload": {
+    "data": {
+      "battery": 4,
+      "beep": true,
+      "devTemperature": 19,
+      "event": {
+        "keyMask": 1,
+        "type": "LongPress"
+      },
+      "loraInfo": {
+        "devNetType": "A",
+        "gatewayId": "",
+        "gateways": 1,
+        "signal": 0
+      },
+      "version": "0414"
+    },
+    "deviceId": "SmartRemoter-2",
+    "event": "SmartRemoter.StatusChange",
+    "msgid": "1797719619340",
+    "time": 1797719619341
+  },
+  "raw_type": "SmartRemoter",
+  "request": {
+    "method": "SmartRemoter.getState",
+    "targetDevice": "SmartRemoter-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "online": true,
+      "reportAt": "2026-12-19T22:33:39.328Z",
+      "state": {
+        "battery": 4,
+        "beep": true,
+        "devTemperature": 19,
+        "event": {
+          "keyMask": 1,
+          "type": "LongPress"
+        },
+        "version": "0414"
+      }
+    },
+    "desc": "Success",
+    "method": "SmartRemoter.getState",
+    "msgid": 1797719619363,
+    "time": 1797719619363
+  },
+  "sequence": 5
+}

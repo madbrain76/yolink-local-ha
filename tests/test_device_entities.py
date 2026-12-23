@@ -14,6 +14,7 @@ from yolink_test_helpers import (
 
 from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
+from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
     YoLocalOutletPowerSensor,
@@ -450,3 +451,39 @@ def test_device_from_api_recognises_manipulator_type() -> None:
     assert device.device_type == "Manipulator"
     assert device.display_type == "Manipulator"
     assert device.model == "YS4909-UC"
+
+
+def test_polled_outlet_power_replaces_an_earlier_report() -> None:
+    """A poll updates the power an MQTT report set before.
+
+    The report carries power inside the merged state and the getState reply beside
+    `state` (Outlet-1/http_initial.json). An outlet switched off kept showing the
+    power of its last report until the next one, up to 30 minutes later.
+    """
+    coordinator = make_coordinator()
+    device = make_device(device_type="Outlet", model="YS6614-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._on_device_event(
+        DeviceEvent.from_payload(
+            {
+                "deviceId": device.device_id,
+                "event": "Outlet.Report",
+                "data": {"state": "open", "power": 139, "watt": 0},
+            }
+        )
+    )
+    [power] = [
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if entity.unique_id == f"{device.device_id}_power"
+    ]
+    assert power.native_value == 13.9
+
+    async def get_state(_device) -> dict[str, object]:
+        return {"state": "closed", "power": 0, "watt": 0, "version": "1404"}
+
+    coordinator._client = SimpleNamespace(get_state=get_state)
+    coordinator._states = asyncio.run(coordinator._async_update_data())
+
+    assert power.native_value == 0
+    assert YoLocalSwitch(coordinator, device).is_on is False

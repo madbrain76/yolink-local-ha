@@ -68,7 +68,7 @@ def normalize_mqtt_time(timestamp_ms: Any) -> str | None:
         return None
     try:
         return datetime.fromtimestamp(float(timestamp_ms) / 1000, UTC).isoformat()
-    except (TypeError, ValueError, OSError):
+    except (TypeError, ValueError, OSError, OverflowError):
         return None
 
 

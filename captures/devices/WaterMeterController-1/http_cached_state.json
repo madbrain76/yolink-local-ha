@@ -1,0 +1,75 @@
+{
+  "captured_at": "2026-12-22T00:21:42.980873+00:00",
+  "device_id": "WaterMeterController-1",
+  "device_name": "WaterMeterController-1",
+  "display_type": "WaterMeterController",
+  "raw_type": "WaterMeterController",
+  "request": {
+    "method": "WaterMeterController.getState",
+    "targetDevice": "WaterMeterController-1",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "online": true,
+      "reportAt": "2026-12-21T20:59:40.646Z",
+      "state": {
+        "alarm": {
+          "leak": false,
+          "overrunAmount24H": false,
+          "overrunDurationOnce": false,
+          "overrunTimes24H": false,
+          "reminder": false,
+          "valveError": false
+        },
+        "attributes": {
+          "alertInterval": 5,
+          "autoCloseValve": {
+            "leakDetection": false,
+            "overrunAmount24H": false,
+            "overrunDurationOnce": false,
+            "overrunTimes24H": false
+          },
+          "beep": false,
+          "meterStepFactor": 1117,
+          "meterUnit": 3,
+          "overrunAmount24H": 10167,
+          "overrunDurationOnce": 180,
+          "overrunTimes24H": 0,
+          "screenMeterUnit": 0
+        },
+        "battery": 4,
+        "dailyUsage": {
+          "amount": 0,
+          "times": 0
+        },
+        "loraInfo": {
+          "devNetType": "A",
+          "gatewayId": "",
+          "gateways": 1,
+          "signal": 0
+        },
+        "powerSupply": "battery",
+        "recentUsage": {
+          "amount": 454,
+          "duration": 1
+        },
+        "state": {
+          "meter": 354419,
+          "valve": "open",
+          "waterFlowing": false
+        },
+        "tz": -5,
+        "valveMaintance": {
+          "day": 1,
+          "time": "3:0",
+          "type": "monthly"
+        },
+        "version": "0903"
+      }
+    },
+    "desc": "Success",
+    "method": "WaterMeterController.getState"
+  }
+}
