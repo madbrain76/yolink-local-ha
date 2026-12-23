@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import aiohttp
@@ -19,6 +23,24 @@ from yolink_tooling_common import (
     normalize_event_payload,
     normalize_host,
 )
+
+INTEGRATION_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "yolocal"
+
+
+def _load_integration_file(name: str, relative_path: str) -> ModuleType:
+    """Load one Home Assistant-free file of the integration, without its package."""
+    spec = importlib.util.spec_from_file_location(name, INTEGRATION_DIR / relative_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# The integration's own model table and press decoder, so that this script
+# reports a press exactly when the integration would fire one.
+yolocal_const = _load_integration_file("yolocal_const", "const.py")
+yolocal_device = _load_integration_file("yolocal_device", "api/device.py")
 
 
 def extract_th(state: dict[str, Any]) -> dict[str, float | int | None]:
@@ -78,6 +100,46 @@ def extract_motion(state: dict[str, Any]) -> str | None:
     if isinstance(nested, str):
         return nested
     return None
+
+
+def classify_button_event(
+    payload: Any, button_count: int, received_at: datetime
+) -> tuple[bool, str]:
+    """Judge a SmartRemoter MQTT packet as the integration does.
+
+    Returns whether the integration would fire it as a press, and a line
+    describing it. It counts only if it is a StatusChange whose press the
+    integration's decoder accepts for this model, carries the hub's time and
+    msgid, and is within the integration's delivery delay limit. Anything else
+    is reported, never detected. The script stops at the first press, so it
+    does not track replays of an earlier one.
+    """
+    if not isinstance(payload, dict):
+        return False, f"NOT A PRESS: {payload!r}"
+    event_name = payload.get("event")
+    event_data = payload.get("data")
+    press = event_data.get("event") if isinstance(event_data, dict) else None
+    if (
+        not isinstance(event_name, str)
+        or event_name not in yolocal_const.SMART_REMOTER_PRESS_EVENTS
+    ):
+        return False, f"NOT A PRESS: {event_name!r}: {press!r}"
+    trigger_types = yolocal_const.smart_remoter_trigger_types(event_data, button_count)
+    if not trigger_types:
+        return False, f"REJECTED (the integration ignores it): {event_name}: {press!r}"
+    sent_at = yolocal_const.mqtt_packet_time(payload)
+    if sent_at is None:
+        return False, f"REJECTED (no usable hub time): {payload.get('time')!r}"
+    if yolocal_const.mqtt_packet_msgid(payload) is None:
+        return False, f"REJECTED (no usable msgid): {payload.get('msgid')!r}"
+    # Positive: the hub stamped it before this machine got it.
+    age = (received_at - sent_at).total_seconds()
+    if received_at - sent_at > yolocal_const.MQTT_EVENT_MAX_DELAY:
+        return False, f"REJECTED (delayed: received {age:+.3f} s after hub time)"
+    return True, (
+        f"PRESS DETECTED: {', '.join(trigger_types)} ({event_name}: {press!r}; "
+        f"received {age:+.3f} s after hub time)"
+    )
 
 
 def diff_states(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
@@ -175,6 +237,13 @@ def get_device_defaults(kind: str) -> tuple[str, str]:
         )
     if kind == "lock":
         return (os.getenv("YOLINK_LOCK_MODEL_NUMBER_SERIAL") or "", "")
+    if kind == "button":
+        return (
+            os.getenv("YOLINK_REMOTE_3614_SERIAL")
+            or os.getenv("YOLINK_REMOTE_3604_SERIAL")
+            or "",
+            os.getenv("YOLINK_REMOTE_DEVICE_NAME", ""),
+        )
     return "", ""
 
 
@@ -191,6 +260,7 @@ async def run(args: argparse.Namespace) -> int:
         "tilt": "DoorSensor",
         "leak": "LeakSensor",
         "lock": "Lock",
+        "button": "SmartRemoter",
     }
     expected_type = expected_type_map[kind]
 
@@ -274,6 +344,21 @@ async def run(args: argparse.Namespace) -> int:
             print(f"Watching device: {device.get('name')} ({device_id})")
             print(f"Initial motion state={baseline_motion}")
             print(f"Waiting up to {args.timeout}s for motion state change...")
+        elif kind == "button":
+            model = yolocal_device.Device.from_api(device).model
+            button_count = yolocal_const.smart_remoter_button_count(model)
+            nested = current_state.get("state")
+            last_press = nested.get("event") if isinstance(nested, dict) else None
+            print(f"Watching device: {device.get('name')} ({device_id})")
+            if button_count:
+                print(f"Model {model}: {button_count} buttons")
+            else:
+                print(
+                    f"Model {model} is not supported: the integration ignores its "
+                    "presses, so none will be reported as detected."
+                )
+            print(f"Last press per getState (not a new press): {last_press!r}")
+            print(f"Waiting up to {args.timeout}s for a button press...")
         elif kind == "any":
             print(f"Watching device: {device.get('name')} ({device_id})")
             print(f"Device type: {device_type}")
@@ -300,6 +385,15 @@ async def run(args: argparse.Namespace) -> int:
                 return
 
             if event_device_id != device_id:
+                return
+
+            if kind == "button":
+                is_press, description = classify_button_event(
+                    payload, button_count, datetime.now(UTC)
+                )
+                print(description)
+                if is_press:
+                    loop.call_soon_threadsafe(done.set)
                 return
 
             old_state = dict(current_state)
@@ -397,7 +491,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--kind",
-        choices=("any", "th", "temp", "motion", "door", "tilt", "leak", "lock"),
+        choices=("any", "th", "temp", "motion", "door", "tilt", "leak", "lock", "button"),
         default=os.getenv("YOLINK_KIND", "th"),
     )
     parser.add_argument(
