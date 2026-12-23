@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 from yolink_test_helpers import (
@@ -316,3 +318,39 @@ def test_water_meter_new_mqtt_event_recovers_inferred_contact() -> None:
 def _parse_timestamp_for_test(value: str) -> datetime:
     """Parse the coordinator's serialized UTC timestamp in test assertions."""
     return datetime.fromisoformat(value)
+
+
+def test_cached_getstate_reply_restores_meter_and_valve_after_a_restart() -> None:
+    """A battery valve is known from the first poll, not only from its next report.
+
+    Replays WaterMeterController-1/http_cached_state.json: the hub answers from
+    its report cache and wraps the whole report in `state`.
+    """
+    capture = json.loads(
+        (
+            Path(__file__).parents[1]
+            / "captures/devices/WaterMeterController-1/http_cached_state.json"
+        ).read_text()
+    )
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5009-UC")
+    coordinator._devices[device.device_id] = device
+    readings = {
+        entity.unique_id.removeprefix(f"{device.device_id}_"): entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterMeterReadingSensor)
+    }
+    [valve] = build_valve_entities(coordinator, device)
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        return capture["response"]["data"]
+
+    coordinator._client = SimpleNamespace(get_state=get_state)
+    asyncio.run(refresh_states(coordinator))
+
+    assert readings["meter"].native_value == 354419 * 1117 / 100000
+    assert readings["dailyUsage_amount"].native_value == 0
+    assert valve.is_closed is False
+    assert YoLocalWaterFlowSensor(coordinator, device).is_on is False
+    contact = coordinator.last_contact_at(device.device_id)
+    assert contact == datetime.fromisoformat(capture["response"]["data"]["reportAt"])

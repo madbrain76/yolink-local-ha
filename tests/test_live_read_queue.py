@@ -2293,7 +2293,7 @@ def test_flat_reply_field_loses_to_its_nested_mqtt_twin(monkeypatch) -> None:
     coordinator = make_coordinator()
     outlet = _outlet()
     coordinator._devices[outlet.device_id] = outlet
-    coordinator._states[outlet.device_id] = {"online": True, "power": 5, "state": "closed"}
+    coordinator._states[outlet.device_id] = {"online": True, "state": {"power": 5, "state": "closed"}}
 
     async def get_state(_device: Device) -> dict[str, object]:
         coordinator._on_device_event(_switch_event(outlet, "open", power=9))
@@ -2303,9 +2303,7 @@ def test_flat_reply_field_loses_to_its_nested_mqtt_twin(monkeypatch) -> None:
     asyncio.run(refresh_states(coordinator))
 
     state = coordinator.get_state(outlet.device_id)
-    assert state["state"] == {"state": "open", "power": 9}
-    assert state["power"] == 5  # Not the older reply's 7.
-    assert state["watt"] == 14040
+    assert state["state"] == {"state": "open", "power": 9, "watt": 14040}
 
 
 @pytest.mark.parametrize(
