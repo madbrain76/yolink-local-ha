@@ -87,6 +87,9 @@ LIVE_READ_OFFLINE_GRACE: dict[str, timedelta] = {
 # After repeated failed reads, skip polling a live-read device for a while so
 # unanswerable queries do not keep the hub's radio busy for other devices.
 LIVE_READ_BACKOFF_MAX = timedelta(hours=1)
+# The hub publishes a report 10 to 20 ms after the time it gives it (reportAt), so
+# a message this close is that report. A sleeping valve's next one came 0.7 s later.
+SAME_REPORT = timedelta(milliseconds=250)
 # Doublings applied to UPDATE_INTERVAL before the cap. Capping the exponent first
 # keeps the multiplication finite: 2 ** 39 intervals overflow timedelta.
 LIVE_READ_BACKOFF_MAX_DOUBLINGS = 8
@@ -307,12 +310,14 @@ FieldPath = tuple[str, ...]
 class _FieldReport:
     """When an MQTT update last reported a field.
 
-    ``sequence`` is the update's place in the coordinator's send order and
-    ``timed`` whether it carried a device report time.
+    ``sequence`` is the update's place in the coordinator's send order,
+    ``timed`` whether it carried a device report time, and ``hub_time`` when the
+    hub sent it.
     """
 
     sequence: int
     timed: bool
+    hub_time: datetime | None = None
 
 
 # Payload keys that are not device values reported under their own name.
@@ -1122,18 +1127,35 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def _newer_reported_fields(
         self, ticket: _ReadTicket, incoming: dict[str, Any]
     ) -> set[FieldPath]:
-        """Return the fields an MQTT update reported while a read was in flight.
+        """Return the fields an MQTT update reported more recently than a reply.
 
-        A reply and an update that both carry report times are ordered by them
+        The hub can answer from the last full report it has. Its saved copy
+        doesn't take in what the device sends in between: a valve confirmed a
+        changed setting 2 s after its report, and getState kept returning the old
+        one. Such a reply carries the report's time, so any field the device sent
+        after that time is newer, however long ago the read was. Both times come
+        from the hub's clock. Availability is the hub's own finding and has no
+        report behind it, so it is left out.
+
+        The rest is about updates that arrived while the read was in flight. A
+        reply and an update that both carry report times are ordered by them
         (``_is_older_report``), so such an update doesn't hold back a reply that
         got this far. Any other update that arrived after the request went out
         counts as newer, since the reply can't be shown to be.
         """
-        timed = _parse_timestamp(incoming.get("reportAt")) is not None
+        reported_at = _parse_timestamp(incoming.get("reportAt"))
+        timed = reported_at is not None
         return {
             path
             for path, report in self._field_reports.get(ticket.device_id, {}).items()
-            if report.sequence > ticket.sequence and not (timed and report.timed)
+            if (report.sequence > ticket.sequence and not (timed and report.timed))
+            or (
+                timed
+                and not report.timed
+                and report.hub_time is not None
+                and report.hub_time > reported_at + SAME_REPORT
+                and path != ("online",)
+            )
         }
 
     def _drop_superseded_fields(
@@ -1454,6 +1476,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         payload: dict[str, Any],
         *,
         read: _ReadTicket | None = None,
+        hub_time: datetime | None = None,
     ) -> None:
         """Record the device payload behind the state that was just stored.
 
@@ -1475,7 +1498,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             ):
                 applied[device_id] = max(applied.get(device_id, 0), read.sequence)
             return
-        report = _FieldReport(next(self._send_order), timed)
+        report = _FieldReport(next(self._send_order), timed, hub_time)
         self._field_reports.setdefault(device_id, {}).update(
             dict.fromkeys((*_reported_fields(payload), ("online",)), report)
         )
@@ -2125,7 +2148,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 # HTTP reply to the same read. Like a read, it supersedes no
                 # reply in flight; the HTTP reply, not the echo, is what can
                 # confirm a command (LockV2 echoes are state_only above).
-                self._note_reported(device_id, normalized_event)
+                self._note_reported(
+                    device_id, normalized_event, hub_time=self._mqtt_event_timestamp(event)
+                )
                 self._note_command_evidence(device_id, normalized_event)
             self._dispatch_device_event(device, event.event, event_data)
 

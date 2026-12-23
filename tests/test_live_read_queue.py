@@ -2458,6 +2458,66 @@ def test_check_read_answered_from_an_older_report_confirms_nothing(
     assert commands == [{"valve": "open"}] * expected_commands
 
 
+def test_saved_hub_reply_does_not_undo_what_the_valve_sent_after_its_report(
+    monkeypatch,
+) -> None:
+    """The hub keeps answering from the last full report after a setting changed.
+
+    Replays a YS5009-UC that reported, then confirmed "close on leak" 2 s later.
+    A poll minutes later still returns the report from before the change. The
+    changed setting is kept until a newer full report, and so is a valve that
+    moved in between. The rest of the reply still applies.
+    """
+
+    def capture(name: str) -> dict:
+        return json.loads((CAPTURES / "WaterMeterController-1" / name).read_text())
+
+    report = capture("mqtt_sleeping_report.json")["mqtt_payload"]
+    changed = capture("mqtt_set_meter_attributes_2.json")["mqtt_payload"]
+    reported_at = datetime.fromtimestamp(report["time"] / 1000, UTC)
+    clock = _pin_clock(monkeypatch, reported_at)
+    coordinator = make_coordinator()
+    valve = make_device(
+        device_id="WaterMeterController-1", device_type="WaterMeterController", model="YS5009-UC"
+    )
+    coordinator._devices[valve.device_id] = valve
+    moved = {
+        "deviceId": valve.device_id,
+        "event": "WaterMeterController.StatusChange",
+        "time": changed["time"] + 1000,
+        "data": {"state": {"valve": "close"}},
+    }
+    for payload in (report, changed, moved):
+        coordinator._on_device_event(DeviceEvent.from_payload(payload))
+    reply = {
+        "online": True,
+        "reportAt": (reported_at - timedelta(milliseconds=19)).isoformat(),
+        "state": {**report["data"], "battery": 3},
+    }
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        return reply
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    def poll() -> dict:
+        clock[0] += timedelta(minutes=5)
+        asyncio.run(refresh_states(coordinator))
+        return coordinator.get_state(valve.device_id)
+
+    state = poll()
+    assert state["state"]["attributes"]["autoCloseValve"]["leakDetection"] is True
+    assert state["state"]["valve"] == "close"
+    assert state["state"]["dailyUsage"] == report["data"]["dailyUsage"]
+    assert state["state"]["battery"] == 3  # Not held back by its own MQTT copy.
+    assert valve.device_id in coordinator._last_good_read
+
+    reply["reportAt"] = (reported_at + timedelta(hours=4)).isoformat()
+    state = poll()
+    assert state["state"]["valve"] == "open"
+    assert state["state"]["attributes"]["autoCloseValve"]["leakDetection"] is False
+
+
 # --- Every request is ordered by its own send time ---------------------------
 
 
