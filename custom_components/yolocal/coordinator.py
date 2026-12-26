@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from time import monotonic
@@ -49,6 +50,8 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+# Called with the devices to build entities for (new devices, and known ones a
+# later scan identified with another model) and the devices that were removed.
 type DeviceRegistryListener = Callable[[list[Device], list[Device]], None]
 type DeviceEventListener = Callable[[str, dict[str, Any]], None]
 
@@ -282,6 +285,41 @@ def _keep_current_fields(
     return {**incoming, "state": nested}
 
 
+# WaterMeterController attributes its readings are converted with.
+WATER_METER_CONVERSION_ATTRIBUTES = ("meterStepFactor", "meterUnit")
+# Device types whose readings and entities depend on the model: how a
+# WaterMeterController's meter converts, and whether it has a Daily usage count.
+MODEL_DEPENDENT_DEVICE_TYPES = frozenset({"WaterMeterController"})
+
+
+def depends_on_model(device: Device) -> bool:
+    """Return whether a device's readings and entities depend on its model.
+
+    Only for these devices is a confirmed model kept across device lists and
+    restarts, and a newly named one announced. Other device types follow the
+    device list as it comes.
+    """
+    return device.device_type in MODEL_DEPENDENT_DEVICE_TYPES
+
+
+def _keep_conversion_attributes(existing: Any, incoming: Any) -> dict[str, Any] | None:
+    """Return incoming attributes with the known conversion inputs it left out.
+
+    An update whose `attributes` carries only some fields must not drop the
+    known meter unit or step factor, or every reading turns unknown. A value
+    the update does carry, even a changed one, wins. Returns None when there is
+    nothing to keep.
+    """
+    if not isinstance(existing, dict) or not isinstance(incoming, dict):
+        return None
+    kept = {
+        key: existing[key]
+        for key in WATER_METER_CONVERSION_ATTRIBUTES
+        if key in existing and key not in incoming
+    }
+    return {**incoming, **kept} if kept else None
+
+
 def _with_attributes(state: dict[str, Any], confirmed: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of a device state with only the confirmed attributes changed."""
     nested = dict(state.get("state")) if isinstance(state.get("state"), dict) else {}
@@ -349,6 +387,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._contacts: dict[str, dict[str, str]] = {}
         self._th_measurements: dict[str, dict[str, list[Any]]] = {}
         self._battery_device_ids: set[str] = set()
+        # Models a device list named for devices whose readings depend on the
+        # model (see depends_on_model), saved so a restart keeps them.
+        self._device_models: dict[str, str] = {}
+        # Per device and count, the last count and the volume it was shown as,
+        # saved so a restart keeps them (see settled_meter_volume).
+        self._meter_volumes: dict[str, dict[str, list[float]]] = {}
+        # Water meters already logged as having no model to convert with.
+        self._unnamed_models_logged: set[str] = set()
         self._contact_store: Store[dict[str, Any]] = Store(
             hass,
             CONTACT_STORE_VERSION,
@@ -505,6 +551,30 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 device_id for device_id in battery_devices if isinstance(device_id, str)
             }
 
+        device_models = stored.get("device_models")
+        if isinstance(device_models, dict):
+            self._device_models = {
+                device_id: model
+                for device_id, model in device_models.items()
+                if isinstance(device_id, str) and isinstance(model, str) and model
+            }
+
+        meter_volumes = stored.get("meter_volumes")
+        if isinstance(meter_volumes, dict):
+            for device_id, volumes in meter_volumes.items():
+                if not isinstance(device_id, str) or not isinstance(volumes, dict):
+                    continue
+                valid = {
+                    name: entry
+                    for name, entry in volumes.items()
+                    if isinstance(name, str)
+                    and isinstance(entry, list)
+                    and len(entry) == 2
+                    and all(_is_measurement(value) for value in entry)
+                }
+                if valid:
+                    self._meter_volumes[device_id] = valid
+
     def _contact_store_data(self) -> dict[str, Any]:
         """Return the bounded contact ledger persisted for the next restart."""
         return {
@@ -513,6 +583,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             "press_events": self._press_events,
             "th_measurements": self._th_measurements,
             "battery_devices": sorted(self._battery_device_ids),
+            "device_models": self._device_models,
+            "meter_volumes": self._meter_volumes,
         }
 
     def _record_th_measurements(self, device_id: str, state: dict[str, Any]) -> None:
@@ -585,6 +657,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             len(self._contacts)
             + len(self._th_measurements)
             + len(self._battery_device_ids)
+            + len(self._device_models)
+            + len(self._meter_volumes)
         )
         self._contacts = {
             device_id: record
@@ -601,6 +675,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             for device_id in self._battery_device_ids
             if device_id in device_ids
         }
+        self._device_models = {
+            device_id: model
+            for device_id, model in self._device_models.items()
+            if device_id in device_ids
+        }
+        self._meter_volumes = {
+            device_id: volumes
+            for device_id, volumes in self._meter_volumes.items()
+            if device_id in device_ids
+        }
         presses_before = len(self._press_events)
         self._press_events = {
             event_id: sent_at
@@ -611,6 +695,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             len(self._contacts)
             + len(self._th_measurements)
             + len(self._battery_device_ids)
+            + len(self._device_models)
+            + len(self._meter_volumes)
         ) != before or len(self._press_events) != presses_before:
             self._schedule_contact_store_save()
 
@@ -886,7 +972,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Set up the coordinator: fetch devices and connect MQTT."""
         await self._async_load_contact_state()
         devices = await self._client.get_devices()
-        self._devices = {d.device_id: d for d in devices}
+        self._devices = {d.device_id: self._keep_known_model(d) for d in devices}
         self._prune_contact_state(set(self._devices))
         self._remove_stale_registry_devices(set(self._devices))
 
@@ -2041,7 +2127,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return None
         if isinstance(event_state, dict):
             if isinstance(existing_state, dict):
-                return {**existing_state, **event_state}
+                merged = {**existing_state, **event_state}
+                attributes = _keep_conversion_attributes(
+                    existing_state.get("attributes"), event_state.get("attributes")
+                )
+                if attributes is not None:
+                    merged["attributes"] = attributes
+                return merged
             return event_state
         if isinstance(existing_state, dict):
             return {**existing_state, "state": event_state}
@@ -2165,7 +2257,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self.async_set_updated_data(refreshed_states)
 
     async def _async_refresh_devices(self) -> bool:
-        """Refresh the device registry and notify listeners if membership changed."""
+        """Refresh the device registry; notify listeners if membership or a model changed."""
         try:
             devices = await self._client.get_devices()
         except Exception as err:
@@ -2174,21 +2266,33 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return False
 
         self._mark_hub_api_available()
-        new_devices = {device.device_id: device for device in devices}
+        new_devices = {
+            device.device_id: self._keep_known_model(device) for device in devices
+        }
         self._discovery_hinted.difference_update(new_devices)
-        if set(new_devices) == set(self._devices):
-            self._devices = new_devices
-            return False
-
         existing_device_ids = set(self._devices)
         added_ids = sorted(set(new_devices) - existing_device_ids)
         removed_ids = sorted(existing_device_ids - set(new_devices))
+        # A device list can leave a model out and a later one name it. The
+        # model decides how readings convert and which entities a device has.
+        remodeled_ids = sorted(
+            device_id
+            for device_id in set(new_devices) & existing_device_ids
+            if depends_on_model(new_devices[device_id])
+            and new_devices[device_id].model != self._devices[device_id].model
+        )
+        if not (added_ids or removed_ids or remodeled_ids):
+            self._devices = new_devices
+            return False
+
         added_devices = [new_devices[device_id] for device_id in added_ids]
         removed_devices = [self._devices[device_id] for device_id in removed_ids]
+        remodeled_devices = [new_devices[device_id] for device_id in remodeled_ids]
         _LOGGER.info(
-            "Device registry changed; added=%s removed=%s.",
+            "Device registry changed; added=%s removed=%s model changed=%s.",
             added_ids,
             removed_ids,
+            remodeled_ids,
         )
         self._devices = new_devices
 
@@ -2196,6 +2300,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._states.pop(device_id, None)
             self._logged_stale_offline_reports.pop(device_id, None)
             self._field_marks.pop(device_id, None)
+            if self._meter_volumes.pop(device_id, None) is not None:
+                # Its entities and statistics go too, so it starts afresh.
+                self._schedule_contact_store_save()
             self._remove_device_from_registry(device_id)
 
         for device in added_devices:
@@ -2223,12 +2330,62 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         for listener in list(self._device_registry_listeners):
             try:
-                listener(added_devices, removed_devices)
+                listener(added_devices + remodeled_devices, removed_devices)
             except Exception:
                 _LOGGER.exception("Device registry listener failed")
 
         self.async_set_updated_data(self._states.copy())
         return True
+
+    def settled_meter_volume(
+        self, device_id: str, name: str, count: float, volume: float | None
+    ) -> float | None:
+        """Return the volume of a meter count, which stays what it first was.
+
+        ``volume`` is the count converted with the latest unit and step factor.
+        If those change while the count does not, no water has run, so the count
+        keeps the volume it was first shown as. It is saved, so that also holds
+        across a restart. A count that never had a volume takes the first one.
+        A usage count can't show that it is a new one of the same size, so after
+        such a change an equal run keeps the volume of the one before.
+        """
+        volumes = self._meter_volumes.get(device_id, {})
+        if name in volumes and volumes[name][0] == count:
+            return volumes[name][1]
+        if volume is not None:
+            self._meter_volumes[device_id] = {**volumes, name: [count, volume]}
+            self._schedule_contact_store_save()
+        return volume
+
+    def _keep_known_model(self, device: Device) -> Device:
+        """Return a listed device with its confirmed model, saving a newly named one.
+
+        Only for devices whose readings depend on the model. A list that names
+        a model confirms it, and it is saved for the next restart. A list
+        without one tells nothing new: the model confirmed earlier, in this
+        session or before a restart, is kept, so the meter conversion never
+        switches back and the device's entities don't churn. A device with no
+        model named or remembered is logged once, since its readings stay
+        unknown until one is.
+        """
+        if not depends_on_model(device):
+            return device
+        if device.model is not None:
+            if self._device_models.get(device.device_id) != device.model:
+                self._device_models[device.device_id] = device.model
+                self._schedule_contact_store_save()
+            return device
+        known = self._device_models.get(device.device_id)
+        if known is None:
+            if device.device_id not in self._unnamed_models_logged:
+                self._unnamed_models_logged.add(device.device_id)
+                _LOGGER.warning(
+                    "The hub did not name the model of %s; its meter and usage "
+                    "volumes stay unknown until it does",
+                    device.name,
+                )
+            return device
+        return replace(device, model=known)
 
     def _mark_hub_api_available(self) -> None:
         """Clear coordinator update error after a successful hub API call."""
@@ -2298,6 +2455,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 continue
             self._remove_entity_registry_entries(device_id)
             registry.async_remove_device(entry.id)
+
+    @property
+    def config_entry_id(self) -> str:
+        """Return the ID of the config entry this coordinator serves."""
+        return self._config_entry_id
 
     def _entity_registry_rows(self) -> list[Any]:
         """Return entity-registry rows owned by this config entry."""
