@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from yolink_test_helpers import (
@@ -17,6 +19,7 @@ from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
+    YoLocalOutletEnergySensor,
     YoLocalOutletPowerSensor,
     YoLocalTHLimitSensor,
     build_sensor_entities,
@@ -26,7 +29,7 @@ from custom_components.yolocal.valve import YoLocalValve
 
 
 def test_outlet_creates_power_sensor_from_deciwatt_payload() -> None:
-    """Outlet power should use the deciwatt payload field, not the zero watt field."""
+    """Outlet power should use the deciwatt payload field, not the watt field."""
     coordinator = make_coordinator()
     device = make_device(device_type="Outlet", display_type="Outlet")
     coordinator._states[device.device_id] = {
@@ -46,6 +49,54 @@ def test_outlet_creates_power_sensor_from_deciwatt_payload() -> None:
 
     assert len(power_sensors) == 1
     assert power_sensors[0].native_value == 5.7
+
+
+def _outlet_energy_sensor(coordinator, device) -> YoLocalOutletEnergySensor:
+    """Return the one energy sensor built for an outlet."""
+    [sensor] = [
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalOutletEnergySensor)
+    ]
+    return sensor
+
+
+def test_outlet_energy_replays_captured_reply() -> None:
+    """The captured YS6614-UC watt field counts hundredths of a kWh."""
+    capture = Path(__file__).parents[1] / "captures/devices/Outlet-1/http_initial.json"
+    text = json.loads(capture.read_text())
+
+    def find(node):
+        if isinstance(node, dict):
+            if "watt" in node:
+                return node
+            node = list(node.values())
+        if isinstance(node, list):
+            return next((hit for item in node if (hit := find(item))), None)
+        return None
+
+    coordinator = make_coordinator()
+    device = make_device(device_type="Outlet", display_type="Outlet")
+    coordinator._states[device.device_id] = {"state": find(text)}
+    sensor = _outlet_energy_sensor(coordinator, device)
+
+    assert sensor.native_value == 140.4
+    assert sensor.unique_id == f"{device.device_id}_energy"
+    assert sensor._attr_native_unit_of_measurement == "kWh"
+    assert sensor._attr_state_class == "total_increasing"
+
+
+def test_outlet_energy_keeps_zero_and_missing_apart() -> None:
+    """A new counter reads 0; a reply without the field has no reading."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="Outlet", display_type="Outlet")
+    sensor = _outlet_energy_sensor(coordinator, device)
+
+    coordinator._states[device.device_id] = {"state": "open", "watt": 0}
+    assert sensor.native_value == 0
+    for state in ({"power": 111}, {"watt": ""}, {"watt": True}):
+        coordinator._states[device.device_id] = {"state": "open", **state}
+        assert sensor.native_value is None
 
 
 def test_outlet_switch_reads_nested_and_flat_state() -> None:

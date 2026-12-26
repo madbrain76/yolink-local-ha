@@ -10,7 +10,13 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfPower, UnitOfTemperature, UnitOfVolume
+from homeassistant.const import (
+    PERCENTAGE,
+    UnitOfEnergy,
+    UnitOfPower,
+    UnitOfTemperature,
+    UnitOfVolume,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -147,6 +153,7 @@ def build_sensor_entities(
         entities.extend(
             [
                 YoLocalOutletPowerSensor(coordinator, device),
+                YoLocalOutletEnergySensor(coordinator, device),
             ]
         )
     elif device.device_type == LOCK_V2_DEVICE_TYPE:
@@ -564,6 +571,30 @@ class YoLocalOutletPowerSensor(YoLocalEntity, SensorEntity):
         if power is None:
             return None
         return float(power) / 10
+
+
+class YoLocalOutletEnergySensor(YoLocalEntity, SensorEntity):
+    """Accumulated energy sensor for YoLink outlets."""
+
+    _attr_device_class = SensorDeviceClass.ENERGY
+    # The outlet's counter has been seen to restart at zero.
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 2
+    _attr_name = "Energy"
+
+    def __init__(self, coordinator: YoLocalCoordinator, device) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"{device.device_id}_energy"
+
+    @property
+    def native_value(self) -> float | None:
+        """Return energy in kWh; the Outlet ``watt`` field counts 0.01 kWh."""
+        energy = self.state_value("watt", fallback=True)
+        if not isinstance(energy, (int, float)) or isinstance(energy, bool):
+            return None
+        return float(energy) / 100
 
 
 class YoLocalMotionSensitivitySensor(YoLocalEntity, SensorEntity):
