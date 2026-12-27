@@ -1,0 +1,87 @@
+{
+  "captured_at": "2026-12-01T03:44:24.430738+00:00",
+  "device_id": "WaterMeterController-2",
+  "device_name": "WaterMeterController-2",
+  "display_type": "WaterMeterController",
+  "env_name": "YOLINK_MYNEWDEV_SERIAL",
+  "raw_type": "WaterMeterController",
+  "request": {
+    "method": "WaterMeterController.getState",
+    "targetDevice": "WaterMeterController-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "time": 1796096664429,
+    "msgid": 1796096664429,
+    "method": "WaterMeterController.getState",
+    "desc": "Success",
+    "data": {
+      "state": {
+        "valve": "open",
+        "meter": 2545096,
+        "waterFlowing": false,
+        "meterVersion": "010048",
+        "pipeDiameter": 25,
+        "flowRate": 0
+      },
+      "alarm": {
+        "openReminder": false,
+        "leak": false,
+        "amountOverrun": false,
+        "durationOverrun": false,
+        "highTemp": false,
+        "reminder": false,
+        "lowTemp": false,
+        "highFlowRate": false,
+        "lowFlowRate": false
+      },
+      "battery": 4,
+      "powerSupply": "battery",
+      "valveDelay": {
+        "ch": 1,
+        "off": 0
+      },
+      "attributes": {
+        "openReminder": 0,
+        "screenMeterUnit": 0,
+        "meterUnit": 3,
+        "alertInterval": 0,
+        "meterStepFactor": 10,
+        "leakLimit": 38,
+        "autoCloseValve": false,
+        "overrunAmountACV": false,
+        "overrunDurationACV": false,
+        "leakPlan": "off",
+        "overrunAmount": 1514,
+        "overrunDuration": 30,
+        "tempLimit": {
+          "min": 0,
+          "max": 46.2
+        },
+        "flowRateLimit": {
+          "max": 65534,
+          "min": 0
+        },
+        "alarmSilenceDuration": 0
+      },
+      "version": "1816",
+      "tz": -5,
+      "recentUsage": {
+        "amount": 1,
+        "duration": 1
+      },
+      "temperature": 25.2,
+      "dailyUsage": 1,
+      "loraP2PHash": "REDACTED",
+      "alarmSilenceRemaining": 0,
+      "loraInfo": {
+        "devNetType": "D",
+        "signal": -38,
+        "gatewayId": "LocalHub-1",
+        "gateways": 1,
+        "location": "REDACTED"
+      }
+    }
+  }
+}

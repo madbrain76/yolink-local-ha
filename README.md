@@ -42,12 +42,12 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | LockV2 | Lock, Event, Binary Sensor, Number, Select, Switch, Sensor | Lock/unlock with who operated it, activity events, doorbell (YS7616-UC only), built-in door sensor (YS7618-UC only), lock settings, user and PIN management actions, battery | YS7618-UC, YS7616-UC |
 | Manipulator | Valve, Sensor | Open/closed control, battery | YS4909-UC
 | MotionSensor | Binary Sensor | Motion detected, battery | YS7804-UC
-| Outlet | Switch, Sensor | On/off state, power | YS6614-UC
+| Outlet | Switch, Sensor | On/off state, power, energy | YS6614-UC
 | SmartRemoter | Event, Device triggers, Sensor | Button short/long press, battery | YS3614-UC, YS3604-UC
 | TempSensor | Sensor | Temperature, battery | YS8004-UC
 | THSensor | Sensor | Temperature, humidity, battery | YS8003-UC, YS8005-UC, YS8007-UC
 | TiltSensor | Binary Sensor | Open/closed state, battery | YS7706-UC
-| WaterMeterController | Valve, Binary Sensor, Sensor | Valve control, water flow, alarms, meter and usage readings, battery | YS5009-UC
+| WaterMeterController | Valve, Binary Sensor, Sensor | Valve control, water flow, alarms, meter and usage readings, battery | YS5009-UC, YS5018-UC
 
 Additional device types can be added -- contributions welcome.
 
@@ -61,7 +61,7 @@ This project includes additional entities and diagnostics, not available in the 
 - LockV2: `Activity` and `Doorbell` events, `Door` (models with a door sensor), `Auto-lock delay`, `Sound level`, `Door handing`, `Set button`, `Open remind delay`
 - LeakSensor: `Detector error`, `Device temperature`, `Freeze error`, `Reminder`
 - MotionSensor : `Alert interval`, `Device temperature`, `LED alarm`, `No-motion delay`, `Sensitivity`
-- Outlet: `Power`
+- Outlet: `Power`, `Energy`
 - TempSensor : `Continuous alert interval`, `High humidity` (bug), `High temperature`, `Low humidity` (bug), `Low temperature`, `Temperature correction`
 - THSensor 8003 : `Continuous alert interval`, `High humidity`, `High temperature`, `Humidity correction`, `LCD temperature unit`, `Low humidity`, `Low temperature`, `Temperature correction`
 - THSensor 8005 : `Continuous alert interval`, `High humidity`, `High temperature`, `Humidity correction`, `Humidity max threshold`, `Humidity min threshold`, `LCD temperature unit` (bug), `Low humidity`, `Low temperature`, `Temperature correction`, `Temperature max threshold`, `Temperature min threshold`
@@ -72,7 +72,7 @@ This project includes additional entities and diagnostics, not available in the 
 Diagnostics entities listed as "bug" are being returned from the Yolink local API in JSON responses, but not actually applicable to the specific models. This integration merely exposes them. The values are bogus, and should be ignored.
 This bug would be best fixed by Yolink in their local API implementation, rather than manually blacklisted in this project.
 
-Outlet `Power` is derived from the local API `power` field, which reports deciwatts on the tested YS6614-UC smart plug. The local API `watt` field was observed to remain at `0` and is not exposed.
+Outlet `Power` is derived from the local API `power` field, which reports deciwatts on the tested YS6614-UC smart plug. `Energy` is the outlet's own counter, read from the `watt` field, which despite its name counts hundredths of a kWh (`351` is 3.51 kWh). This was verified on a YS6614-UC against the YoLink cloud integration. It can be used in the energy dashboard. The counter sometimes restarts at `0` and counts up again, which Home Assistant treats as a new cycle.
 
 GarageDoor controllers only pulse the opener's relay and report no door position, and the local API doesn't report which sensor is paired with them in the YoLink app. So the integration exposes a `Toggle` button: each press sends one `GarageDoor.toggle`, which is never retried, and a press while one is still being sent is ignored. A pulse can start, stop or reverse the door depending on the opener, so anything built on this button, such as a cover combined with a door sensor, has to make sure it never sends a second pulse before the sensor has reported the result of the first.
 
@@ -95,7 +95,9 @@ If a credential write is reported as unconfirmed, check the lock before retrying
 
 On the tested YS7618-UC, the hub sometimes returned `000201` after storing a time-range temporary code. Deletion also returned `000201` and left the codes on the lock, so time-range code deletion is not verified on that model. Verify the result by listing temporary codes with their values masked. The integration does not resend an unconfirmed credential write. To troubleshoot an unconfirmed add, temporarily enable debug logging for `custom_components.yolocal.lock_users`: it reports the pre-add and post-timeout credential read outcomes without including credential values or schedules. Review logs for secrets before sharing them.
 
-WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes.
+WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes. The YS5009-UC's `meterStepFactor` is a scaled step size (`raw × factor / 100000`). The YS5018-UC reports steps per `meterUnit` (`raw / factor`), the same conversion the YoLink cloud integration uses; its readings are converted to liters from gallons, hundred cubic feet or cubic meters as `meterUnit` says, and show no value for an unknown unit. Other named models keep the YS5009-UC conversion, as in earlier releases: no report shows it to be wrong for them, and showing no value would remove readings that work today. A model gets its own conversion once captures confirm it, so please open an issue with a capture if yours reads wrong. If a YS5018-UC's unit or step factor changes while a count stays the same, its volume is kept until the count changes, also across a restart. A meter whose model the hub has not named yet shows no `Meter reading`, `Daily usage` or `Recent usage` volume until it does, and logs a warning once; a model named once is remembered across restarts. On the YS5018-UC, only `Leak alarm` and `Reminder alarm` have values for now; its other alarm entities show unknown.
+
+Upgrading a YS5018-UC from an earlier release: Meter reading and Recent usage were 1000x too small before, and Daily usage showed no value. The first corrected Meter reading is a large jump, which Home Assistant's long-term statistics record once as usage (on the Energy dashboard's water graph too); adjust that hour's sum in the statistics tools if it matters to you. Daily usage starts from its first value, so it causes no jump.
 
 The THSensor `Continuous alert interval` diagnostic (previously named `Reporting interval`) controls repeated alerts. The separate `Record interval` diagnostic shows the configured sampling interval, in minutes, when the device supplies it. Existing alert-interval entity IDs are preserved.
 

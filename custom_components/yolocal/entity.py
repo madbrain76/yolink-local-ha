@@ -17,12 +17,19 @@ from homeassistant.util import dt as dt_util
 
 from .api import ApiError, Device
 from .const import DOMAIN
-from .coordinator import STALE_REPORT_AGE, YoLocalCoordinator, device_contact_timestamp
+from .coordinator import (
+    STALE_REPORT_AGE,
+    YoLocalCoordinator,
+    depends_on_model,
+    device_contact_timestamp,
+)
 
 EntityBuilder = Callable[[YoLocalCoordinator, Device], Iterable[Entity]]
 EntityRefreshNeeded = Callable[[YoLocalCoordinator, Device, list[Entity]], bool]
 # Whether what a device supports is settled enough to retire its leftover rows.
 EntityRetireReady = Callable[[YoLocalCoordinator, Device], bool]
+# Unique ID suffixes to retire, for every device or chosen per device.
+RetirableSuffixes = tuple[str, ...] | Callable[[Device], tuple[str, ...]]
 
 
 async def async_setup_device_entities(
@@ -31,22 +38,30 @@ async def async_setup_device_entities(
     async_add_entities: AddEntitiesCallback,
     build_entities: EntityBuilder,
     refresh_needed: EntityRefreshNeeded | None = None,
-    retirable_suffixes: tuple[str, ...] = (),
+    retirable_suffixes: RetirableSuffixes = (),
+    retire_domain: str | None = None,
     retire_ready: EntityRetireReady | None = None,
 ) -> None:
     """Set up entities that follow the YoLink dynamic device registry.
 
+    ``retire_domain`` limits retirement to registry rows of that entity domain,
+    so one platform never removes another platform's row with the same unique ID.
     Leftover rows of a device that ``retire_ready`` rejects at setup are
     retired on a later update, once it accepts the device.
     """
     coordinator: YoLocalCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities_by_device_id: dict[str, list[Entity]] = {}
+    # The model each device's entities were built for. For a device whose
+    # entities depend on the model (depends_on_model), a later scan can name a
+    # model the first device list left out, which changes the entities it
+    # should have. Other devices keep the entities they were built with.
+    built_models: dict[str, str | None] = {}
 
     async def _remove_entities(entities: list[Entity]) -> None:
         removed: list[str] = []
         for entity in entities:
             if isinstance(entity, YoLocalEntity):
-                entity_id = getattr(entity, "entity_id", None)
+                entity_id = entity.registry_entity_id()
                 await entity.async_remove_from_hass()
                 if entity_id:
                     removed.append(entity_id)
@@ -56,11 +71,19 @@ async def async_setup_device_entities(
         new_entities: list[Entity] = []
         for device in devices:
             existing = entities_by_device_id.get(device.device_id)
-            if existing is not None and (
-                refresh_needed is None
-                or not refresh_needed(coordinator, device, existing)
+            if (
+                existing is not None
+                and not (
+                    depends_on_model(device)
+                    and built_models.get(device.device_id) != device.model
+                )
+                and (
+                    refresh_needed is None
+                    or not refresh_needed(coordinator, device, existing)
+                )
             ):
                 continue
+            built_models[device.device_id] = device.model
             built = list(build_entities(coordinator, device))
             if existing is None:
                 entities_by_device_id[device.device_id] = built
@@ -88,9 +111,10 @@ async def async_setup_device_entities(
     async def remove_devices(device_ids: list[str]) -> None:
         removed: list[str] = []
         for device_id in device_ids:
+            built_models.pop(device_id, None)
             for entity in entities_by_device_id.pop(device_id, []):
                 if isinstance(entity, YoLocalEntity):
-                    entity_id = getattr(entity, "entity_id", None)
+                    entity_id = entity.registry_entity_id()
                     await entity.async_remove_from_hass()
                     if entity_id:
                         removed.append(entity_id)
@@ -115,6 +139,7 @@ async def async_setup_device_entities(
         coordinator,
         build_entities,
         retirable_suffixes,
+        retire_domain,
         coordinator.devices.values(),
         retire_ready,
     )
@@ -132,7 +157,8 @@ async def async_setup_device_entities(
                     settled.append(device)
             if settled:
                 _retire_orphan_entities(
-                    hass, entry, coordinator, build_entities, retirable_suffixes, settled
+                    hass, entry, coordinator, build_entities,
+                    retirable_suffixes, retire_domain, settled
                 )
 
         entry.async_on_unload(coordinator.async_add_listener(retire_settled_devices))
@@ -149,7 +175,8 @@ def _retire_orphan_entities(
     entry: ConfigEntry,
     coordinator: YoLocalCoordinator,
     build_entities: EntityBuilder,
-    retirable_suffixes: tuple[str, ...],
+    retirable_suffixes: RetirableSuffixes,
+    retire_domain: str | None,
     devices: Iterable[Device],
     retire_ready: EntityRetireReady | None = None,
 ) -> set[str]:
@@ -179,14 +206,22 @@ def _retire_orphan_entities(
         rows = list(getattr(registry, "entities", {}).values())
     removed: list[str] = []
     for device in ready:
+        suffixes = (
+            retirable_suffixes(device)
+            if callable(retirable_suffixes)
+            else retirable_suffixes
+        )
+        if not suffixes:
+            continue
+        retirable = {f"{device.device_id}{suffix}" for suffix in suffixes}
         wanted = {entity.unique_id for entity in build_entities(coordinator, device)}
         for row in rows:
             unique_id = getattr(row, "unique_id", None)
-            if not unique_id or unique_id in wanted:
+            if not unique_id or unique_id in wanted or unique_id not in retirable:
                 continue
-            if unique_id not in {
-                f"{device.device_id}{suffix}" for suffix in retirable_suffixes
-            }:
+            if retire_domain is not None and (
+                str(getattr(row, "entity_id", "")).partition(".")[0] != retire_domain
+            ):
                 continue
             registry.async_remove(row.entity_id)
             removed.append(row.entity_id)
@@ -245,14 +280,28 @@ class YoLocalEntity(CoordinatorEntity[YoLocalCoordinator]):
             return value
         return self.device_state.get(key)
 
+    def registry_entity_id(self) -> str | None:
+        """Return the entity ID of this entity's own registry entry, if it has one.
+
+        The entry is found by unique ID and must belong to this config entry.
+        The entity's own ``entity_id`` can be out of date: after a rename its
+        former ID may belong to an unrelated entity, which must not be removed.
+        """
+        domain = str(getattr(self, "entity_id", None) or "").partition(".")[0]
+        if not domain or self.unique_id is None:
+            return None
+        registry = er.async_get(self.coordinator.hass)
+        entity_id = registry.async_get_entity_id(domain, DOMAIN, self.unique_id)
+        entry = registry.async_get(entity_id) if entity_id else None
+        if entry is None or entry.config_entry_id != self.coordinator.config_entry_id:
+            return None
+        return entity_id
+
     async def async_remove_from_hass(self) -> None:
         """Remove this entity from HA, including its registry entry when present."""
-        entity_id = getattr(self, "entity_id", None)
-        if entity_id:
-            registry = er.async_get(self.coordinator.hass)
-            if registry.async_get(entity_id) is not None:
-                registry.async_remove(entity_id)
-                return
+        if (entity_id := self.registry_entity_id()) is not None:
+            er.async_get(self.coordinator.hass).async_remove(entity_id)
+            return
         if hasattr(self, "async_remove"):
             await self.async_remove()
 
