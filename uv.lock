@@ -520,6 +520,6 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9.0" },
+    { name = "aiohttp", specifier = ">=3.10.0" },
     { name = "paho-mqtt", specifier = ">=2.1.0" },
 ]

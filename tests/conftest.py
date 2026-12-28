@@ -827,8 +827,16 @@ def _install_runtime_dependency_stubs() -> None:
     class ClientConnectionError(Exception):
         """Minimal aiohttp connection error stub."""
 
+    class ClientConnectorError(ClientConnectionError):
+        """No connection could be made."""
+
+    class ConnectionTimeoutError(ClientConnectionError, TimeoutError):
+        """Making a connection took too long."""
+
     aiohttp.ClientSession = ClientSession
     aiohttp.ClientConnectionError = ClientConnectionError
+    aiohttp.ClientConnectorError = ClientConnectorError
+    aiohttp.ConnectionTimeoutError = ConnectionTimeoutError
     sys.modules["aiohttp"] = aiohttp
 
     paho = ModuleType("paho")

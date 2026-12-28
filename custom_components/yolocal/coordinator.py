@@ -10,6 +10,7 @@ import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from math import isfinite
 from time import monotonic
 from typing import Any
@@ -93,6 +94,10 @@ LIVE_READ_BACKOFF_MAX = timedelta(hours=1)
 # The hub publishes a report 10 to 20 ms after the time it gives it (reportAt), so
 # a message this close is that report. A sleeping valve's next one came 0.7 s later.
 SAME_REPORT = timedelta(milliseconds=250)
+# An MQTT update sent this much before the last one, or less, was overtaken on the
+# way. A bigger step back is more likely the hub's clock being set, which nothing
+# shows until its next reply, and then a leak alert must not be taken for old.
+MQTT_OVERTAKEN_MAX = timedelta(seconds=10)
 # Doublings applied to UPDATE_INTERVAL before the cap. Capping the exponent first
 # keeps the multiplication finite: 2 ** 39 intervals overflow timedelta.
 LIVE_READ_BACKOFF_MAX_DOUBLINGS = 8
@@ -259,16 +264,28 @@ class _ReadTicket:
     reply against MQTT updates (``_FieldReport``), against replies to other
     reads (only one to a read sent later supersedes it), and against commands
     (``_CommandEvidence``: only a read sent after a command can confirm it).
+    ``first_sequence`` is the place of the read's first request: a read fails
+    only as a whole, so anything that showed the device online since then
+    contradicts the failure (``_note_availability``).
     """
 
     device_id: str
     generation: int
     sent_at: float = 0.0
     sequence: int = 0
+    first_sequence: int = 0
 
 
 class _StaleReadError(Exception):
     """A queued read was dropped before it was sent: its device left or came back."""
+
+
+class _CommandDroppedError(HomeAssistantError):
+    """A command was dropped before it was sent; the message says why."""
+
+
+# Raised when no connection to the hub was made, so the request never left.
+NOT_SENT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 
 
 @dataclass(slots=True)
@@ -288,9 +305,11 @@ class _CommandEvidence:
     ``after`` is the place in the send order of the command's latest setState
     attempt: a read sent before it can still answer afterwards, with the state
     from before the attempt, so only replies to reads with a later
-    ``_ReadTicket.sequence`` count. ``sent_at`` is that attempt's time: a
-    report made before it can still arrive, or be what the hub answers a read
-    with, afterwards. ``confirmed`` is set once a single report from after the
+    ``_ReadTicket.sequence`` count. ``sent_at`` is that attempt's ``monotonic()``
+    time: a report made before it can still arrive, or be what the hub answers a
+    read with, afterwards. Both are taken as the request goes out. Before that,
+    while the client is still getting a token, say, ``after`` is None and
+    nothing counts. ``confirmed`` is set once a single report from after the
     attempt shows the command's values (see ``_note_command_evidence``), never
     from older cached values that an unrelated update (power only, say) left in
     place. Each attempt starts afresh. Trackers compare by identity, so commands
@@ -299,9 +318,9 @@ class _CommandEvidence:
     again over it, and its failure says nothing about the device any more.
     """
 
-    after: int
     params: dict[str, Any]
-    sent_at: datetime
+    after: int | None = None
+    sent_at: float = 0.0
     confirmed: bool = False
     superseded: bool = False
 
@@ -315,13 +334,14 @@ class _FieldReport:
     """When an MQTT update last reported a field.
 
     ``sequence`` is the update's place in the coordinator's send order,
-    ``timed`` whether it carried a device report time, and ``hub_time`` when the
-    hub sent it.
+    ``timed`` whether it carried a device report time, ``hub_time`` when the hub
+    sent it, and ``clock`` the hub clock that time is from (``HubClock.changes``).
     """
 
     sequence: int
     timed: bool
     hub_time: datetime | None = None
+    clock: int = 0
 
 
 # Payload keys that are not device values reported under their own name.
@@ -383,7 +403,10 @@ def _merge_newer_block(
 def _without_fields(
     reply: dict[str, Any], current: dict[str, Any], newer: set[FieldPath]
 ) -> dict[str, Any]:
-    """Return a reply without the fields that a newer update reported."""
+    """Return a payload without the fields that a newer update reported.
+
+    Availability is not one of them: see ``_note_availability``.
+    """
     nested = current.get("state")
     cached = {**current, **nested} if isinstance(nested, dict) else current
 
@@ -398,17 +421,19 @@ def _without_fields(
 
     result = {key: reply[key] for key in PAYLOAD_KEYS if key in reply}
     result.update(keep({k: v for k, v in reply.items() if k not in PAYLOAD_KEYS}))
-    if ("online",) in newer:
-        # Kept in the reply, or its report time alone would count as news that
-        # the device is back online (_apply_event_availability).
-        result.pop("online", None)
-        if "online" in current:
-            result["online"] = current["online"]
     if isinstance(reply.get("state"), dict):
         result["state"] = keep(reply["state"])
     elif ("state",) in newer:
         result.pop("state", None)
     return result
+
+
+def _with_online_of(state: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    """Return a state with the online flag of another one, or without if it has none."""
+    state = {key: value for key, value in state.items() if key != "online"}
+    if "online" in other:
+        state["online"] = other["online"]
+    return state
 
 
 def _attributes_match(state: dict[str, Any], requested: dict[str, Any]) -> bool:
@@ -422,8 +447,9 @@ def _attributes_match(state: dict[str, Any], requested: dict[str, Any]) -> bool:
 
 LOCK_STATE_FIELDS = ("lock", "door")
 # A field mark: its local monotonic ordering point and, when available, its
-# MQTT time (or the wall-clock confirmation time for a settings write).
-FieldMark = tuple[float, datetime | None]
+# MQTT time (for a settings write, the hub's time when it was confirmed) with the
+# hub clock that time is from (``HubClock.changes``).
+FieldMark = tuple[float, datetime | None, int]
 
 
 def _lock_field_paths(state: dict[str, Any]) -> set[str]:
@@ -580,6 +606,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Per device, when an MQTT update last reported each field. An HTTP
         # reply never overwrites a field that a newer update reported.
         self._field_reports: dict[str, dict[FieldPath, _FieldReport]] = {}
+        # Per device, the place in the send order of the newest thing that
+        # showed it online (True) and offline (False), see _note_availability.
+        self._availability: dict[str, dict[bool, int]] = {}
+        # The reads of each device that were sent and not answered yet.
+        self._reads_in_flight: dict[str, list[_ReadTicket]] = {}
         # The latest send sequence among each device's applied read replies,
         # and among those without a report time. A reply is superseded only by
         # the reply to a read sent after it.
@@ -986,7 +1017,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device_id: str,
         incoming_state: dict[str, Any],
         *,
-        ticket: _ReadTicket | None = None,
+        ticket: _ReadTicket,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Merge a command follow-up read; also return the part of it applied."""
         current_state = self._states.get(device_id, {})
@@ -995,12 +1026,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device = self._devices.get(device_id)
         accepted = (
             self._drop_superseded_fields(device, incoming_state, ticket)
-            if device is not None and ticket is not None
+            if device is not None
             else incoming_state
         )
         merged = self._merge_state_payload(current_state, accepted)
         return (
-            self._apply_http_liveness(device_id, incoming_state, current_state, merged),
+            self._apply_http_liveness(
+                device_id, incoming_state, current_state, merged, ticket
+            ),
             accepted,
         )
 
@@ -1010,8 +1043,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         observed: dict[str, Any],
         previous: dict[str, Any],
         merged: dict[str, Any],
+        ticket: _ReadTicket,
     ) -> dict[str, Any]:
-        """A valid LockV2 device read is contact; an incomplete reply is not."""
+        """Settle whether a device is online after a reply to a read.
+
+        A valid LockV2 device read is contact; an incomplete reply is not. What
+        the reply says about availability counts only if nothing newer says the
+        opposite.
+        """
         self._record_report_contact(device_id, merged)
         device = self._devices.get(device_id)
         lock_v2 = device is not None and device.device_type == LOCK_V2_DEVICE_TYPE
@@ -1021,12 +1060,42 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         state = self._battery_liveness_state(
             device_id, self._apply_contact_record(device_id, merged), previous
         )
+        reported = observed.get("online")
         if lock_v2:
             if contact:
-                return {**state, "online": True}
-            if observed.get("online") is False or previous.get("online") is False:
-                return {**state, "online": False}
+                reported = True
+                state = {**state, "online": True}
+            else:
+                reported = False if reported is False else None
+                if reported is False or previous.get("online") is False:
+                    state = {**state, "online": False}
+        if reported is not None and not self._note_availability(
+            device_id, bool(reported), ticket.sequence
+        ):
+            state = _with_online_of(state, previous)
         return state
+
+    def _note_availability(self, device_id: str, online: bool, sequence: int) -> bool:
+        """Record what showed a device online or offline; return whether it counts.
+
+        Replies and failed reads, commands that succeeded or failed, and MQTT
+        updates all pass here. Each is placed in the send order: a read or
+        command by when it was sent, an MQTT update by when it arrived. It
+        doesn't count if something newer showed the opposite, so an old result
+        that comes in late changes nothing. A failure takes several requests in
+        a row, so it is placed at the first of them. Silence alone
+        (``_enforce_live_read_deadlines``) is not recorded: any later reply or
+        update ends it.
+        """
+        if self._shown_since(device_id, not online, sequence):
+            return False
+        shown = self._availability.setdefault(device_id, {})
+        shown[online] = max(shown.get(online, 0), sequence)
+        return True
+
+    def _shown_since(self, device_id: str, online: bool, sequence: int) -> bool:
+        """Return whether anything since a place in the send order showed this."""
+        return self._availability.get(device_id, {}).get(online, 0) > sequence
 
     @staticmethod
     def _lock_http_is_contact(observed: dict[str, Any]) -> bool:
@@ -1164,8 +1233,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         marks = self._field_marks.setdefault(device_id, {})
         observed_at = monotonic() if observed_at is None else observed_at
         for path in paths:
-            previous_hub_time = marks[path][1] if path in marks else None
-            marks[path] = (observed_at, hub_time if hub_time is not None else previous_hub_time)
+            time_and_clock = (hub_time, self._hub_clock.changes)
+            if hub_time is None and path in marks:
+                time_and_clock = marks[path][1:]
+            marks[path] = (observed_at, *time_and_clock)
 
     def _drop_superseded_lock_fields(
         self, device: Device, incoming: dict[str, Any], read_started: float, *, record: bool = False
@@ -1204,8 +1275,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         changed setting 2 s after its report, and getState kept returning the old
         one. Such a reply carries the report's time, so any field the device sent
         after that time is newer, however long ago the read was. Both times come
-        from the hub's clock. Availability is the hub's own finding and has no
-        report behind it, so it is left out.
+        from the hub's clock.
 
         The rest is about updates that arrived while the read was in flight. A
         reply and an update that both carry report times are ordered by them
@@ -1223,8 +1293,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 timed
                 and not report.timed
                 and report.hub_time is not None
+                and report.clock == self._hub_clock.changes
                 and report.hub_time > reported_at + SAME_REPORT
-                and path != ("online",)
             )
         }
 
@@ -1396,6 +1466,15 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             and self._device_generations.get(device_id, 0) == generation
         )
 
+    def _check_device_is_current(
+        self, device: Device, generation: int, before: str
+    ) -> None:
+        """Raise _CommandDroppedError, saying ``before`` what, if a device is gone."""
+        if self._shutdown:
+            raise _CommandDroppedError(f"YoLink was stopped before {before}")
+        if not self._device_is_current(device.device_id, generation):
+            raise _CommandDroppedError(f"{device.name} was removed before {before}")
+
     def _reply_is_superseded(
         self, ticket: _ReadTicket, incoming_state: dict[str, Any]
     ) -> bool:
@@ -1453,6 +1532,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return False
         if result.status == "unreachable":
             self._note_poll_failure(device_id)
+            if self._shown_since(device_id, True, ticket.first_sequence):
+                _LOGGER.debug(
+                    "Keeping %s online after getState 000201: it was reached since",
+                    device_id,
+                )
+                return False
             if self._live_read_grace(device_id) is not None:
                 self._live_reads_failing.add(device_id)
             if not self._poll_failure_marks_offline(device_id, current_state):
@@ -1463,6 +1548,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     last_contact.isoformat() if last_contact else "<missing>",
                 )
                 return False
+            self._note_availability(device_id, False, ticket.first_sequence)
             refreshed = self._mark_unreachable(device_id, current_state)
             if refreshed is current_state:
                 return False
@@ -1517,7 +1603,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
         self._record_th_measurements(device_id, merged)
         self._note_answered_read(device_id, incoming_state)
-        refreshed = self._apply_http_liveness(device_id, observed, current_state, merged)
+        refreshed = self._apply_http_liveness(
+            device_id, observed, current_state, merged, ticket
+        )
         self._store_state(device_id, refreshed)
         self._note_reported(device_id, incoming_state, read=ticket)
         self._note_command_evidence(device_id, observed, read=ticket)
@@ -1548,17 +1636,20 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         *,
         read: _ReadTicket | None = None,
         hub_time: datetime | None = None,
+        brought: set[FieldPath] | None = None,
     ) -> None:
         """Record the device payload behind the state that was just stored.
 
         Every path that applies a device's reported state (MQTT reports,
         polls, discovery and command reads) calls this right after storing it.
-        An MQTT update marks the fields it reported, and availability, as newer
-        than any reply still in flight. A read reply (``read``) is recorded by
-        its read's send order instead, since it supersedes only replies to reads
-        sent before it. The coordinator's own changes (an offline mark, a
-        placeholder) are never recorded, and MQTT getState echoes never get here
-        (see ``_on_device_event``).
+        An MQTT update marks the fields it reported as newer than any reply
+        still in flight, and the device as online unless it says otherwise. One
+        that a later update has overtaken marks only the fields it still
+        ``brought``. A read reply (``read``) is recorded by its read's send order
+        instead, since it supersedes only replies to reads sent before it. The
+        coordinator's own changes (an offline mark, a placeholder) are never
+        recorded, and MQTT getState echoes never get here (see
+        ``_on_device_event``).
         """
         timed = _parse_timestamp(payload.get("reportAt")) is not None
         if read is not None:
@@ -1569,10 +1660,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             ):
                 applied[device_id] = max(applied.get(device_id, 0), read.sequence)
             return
-        report = _FieldReport(next(self._send_order), timed, hub_time)
+        sequence = next(self._send_order)
+        report = _FieldReport(sequence, timed, hub_time, self._hub_clock.changes)
+        fields = _reported_fields(payload) if brought is None else brought
         self._field_reports.setdefault(device_id, {}).update(
-            dict.fromkeys((*_reported_fields(payload), ("online",)), report)
+            dict.fromkeys(fields, report)
         )
+        if brought is None:
+            self._note_availability(
+                device_id, payload.get("online") is not False, sequence
+            )
 
     def _note_command_evidence(
         self,
@@ -1592,7 +1689,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
           have been sent after it. Values that carry a time (their report's, or
           else the MQTT packet's) must also be from after it on the hub's clock:
           a report made earlier can arrive, or be what the hub answers with,
-          later. While the hub's clock is unknown, nothing shows that they are.
+          later. The hub's clock is known only to within a range, so they must
+          be from after the latest time it can have shown as the attempt went
+          out. While it is unknown, nothing shows that they are.
         - it shows the command's values, and the cache does too. The cache keeps
           the newer value of every field, by the rules of the device type, so a
           reply that a newer update contradicts confirms nothing.
@@ -1604,11 +1703,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         reported_at = _parse_timestamp(payload.get("reportAt")) or hub_time
         current = self._states.get(device_id, {})
         for evidence in self._command_evidence.get(device_id, ()):
-            if read is not None and read.sequence <= evidence.after:
+            if evidence.after is None or (
+                read is not None and read.sequence <= evidence.after
+            ):
                 continue
             if reported_at is not None:
-                sent_at = self._hub_clock.time_at(evidence.sent_at)
-                if sent_at is None or reported_at < sent_at:
+                sent_by = self._hub_clock.latest_time_at(evidence.sent_at)
+                if sent_by is None or reported_at < sent_by:
                     continue
             if self._state_matches_command(
                 payload, evidence.params
@@ -1641,9 +1742,25 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     ) -> dict[str, Any] | None:
         """Send one ticketed getState, with its retries."""
         self._stamp_ticket(ticket)
-        return await self._async_get_state_with_retry(
-            device, attempts=attempts, ticket=ticket
-        )
+        in_flight = self._reads_in_flight.setdefault(device.device_id, [])
+        in_flight.append(ticket)
+        try:
+            return await self._async_get_state_with_retry(
+                device, attempts=attempts, ticket=ticket
+            )
+        finally:
+            in_flight.remove(ticket)
+
+    def _oldest_read_in_flight(self, device_id: str) -> int:
+        """Return the place in the send order that a getState echo arriving now has.
+
+        The echo can't be matched to its read, so it counts as the answer to the
+        oldest one still waiting. With none waiting, another client sent the read.
+        """
+        return min(
+            (ticket.sequence for ticket in self._reads_in_flight.get(device_id, ())),
+            default=0,
+        ) or next(self._send_order)
 
     def _stamp_ticket(self, ticket: _ReadTicket) -> None:
         """Record that a request for a ticket's read goes out now.
@@ -1655,6 +1772,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             raise _StaleReadError(ticket.device_id)
         ticket.sent_at = monotonic()
         ticket.sequence = next(self._send_order)
+        ticket.first_sequence = ticket.first_sequence or ticket.sequence
 
     async def _async_refresh_device_state(
         self,
@@ -1791,26 +1909,59 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         *,
         generation: int,
         evidence: _CommandEvidence,
+        resend: bool = False,
     ) -> dict[str, Any]:
         """Set device state, retrying transient hub-to-device failures.
 
-        ``generation`` is the device generation the command was issued for. A
-        retry is sent, and a final failure marks the device offline, only while
-        the device is still that one, and while no newer command for the same
-        fields (``evidence.superseded``) has started; otherwise the last error is
-        raised. Each attempt starts ``evidence`` afresh: what was seen before it
-        says nothing about whether it reached the device.
+        ``generation`` is the device generation the command was issued for. An
+        attempt is sent, and a final failure marks the device offline, only
+        while the device is still that one, and while no newer command for the
+        same fields (``evidence.superseded``) has started. A ``resend`` is also
+        dropped if the attempt before it has been confirmed. That is checked as
+        each request goes out, since the client can take a while to get a token
+        first. An attempt that is dropped raises the last error, or
+        _CommandDroppedError if there was none.
+
+        Each attempt starts ``evidence`` afresh as it goes out: what was seen
+        before that says nothing about whether it reached the device.
         """
         device_id = device.device_id
-        for attempt in range(1, attempts + 1):
+        first_sent = 0
+        last_error: ApiError | None = None
+
+        def about_to_send() -> None:
+            nonlocal first_sent
+            self._check_device_is_current(device, generation, "the command was sent")
+            if evidence.superseded:
+                raise _CommandDroppedError(
+                    f"The command to {device.name} was not sent: a newer one replaced it"
+                )
+            if resend and evidence.confirmed:
+                raise _CommandDroppedError(f"{device.name} already shows the change")
             evidence.after = next(self._send_order)
-            evidence.sent_at = dt_util.utcnow()
+            evidence.sent_at = monotonic()
             evidence.confirmed = False
+            first_sent = first_sent or evidence.after
+
+        for attempt in range(1, attempts + 1):
+            earlier = (evidence.after, evidence.sent_at, evidence.confirmed)
             try:
-                return await self._client.set_state(device, params)
+                with notify_requests(about_to_send):
+                    result = await self._client.set_state(device, params)
+            except _CommandDroppedError as err:
+                raise last_error or err from None
+            except NOT_SENT_ERRORS:
+                # This attempt never left, so what was seen meanwhile can only be
+                # the answer to an earlier one.
+                evidence.after, evidence.sent_at, confirmed = earlier
+                evidence.confirmed = evidence.after is not None and (
+                    confirmed or evidence.confirmed
+                )
+                raise
             except ApiError as err:
                 if err.code != TRANSIENT_DEVICE_UNREACHABLE:
                     raise
+                last_error = err
                 if attempt < attempts:
                     await asyncio.sleep(1)
                 if evidence.superseded or not self._device_is_current(
@@ -1819,12 +1970,53 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     raise
                 if attempt < attempts:
                     continue
-                self._update_device_state(
-                    device_id,
-                    {**self._states.get(device_id, {}), "online": False},
-                )
+                if self._note_availability(device_id, False, first_sent):
+                    self._update_device_state(
+                        device_id,
+                        {**self._states.get(device_id, {}), "online": False},
+                    )
                 raise
+            self._note_write_succeeded(device_id, generation, evidence.after)
+            return result
         raise RuntimeError("Failed to set device state")
+
+    def _note_write_succeeded(
+        self, device_id: str, generation: int, sequence: int
+    ) -> None:
+        """Record that a device answered a write sent at a place in the send order.
+
+        The hub reports 000201 when it can't reach the device, so a success
+        shows that it is online.
+        """
+        if not self._device_is_current(
+            device_id, generation
+        ) or not self._note_availability(device_id, True, sequence):
+            return
+        # Any device that answers a write would have answered a read.
+        self._note_answered_read(device_id, {"online": True})
+        state = self._states.get(device_id, {})
+        if state.get("online") is False:
+            self._update_device_state(device_id, {**state, "online": True})
+
+    async def _async_call_method(
+        self,
+        device: Device,
+        generation: int,
+        method: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Call a device method once, only if the device is still that one by then."""
+        sequence = 0
+
+        def about_to_send() -> None:
+            nonlocal sequence
+            self._check_device_is_current(device, generation, "the command was sent")
+            sequence = next(self._send_order)
+
+        with notify_requests(about_to_send):
+            result = await self._client.call_method(device, method, params)
+        self._note_write_succeeded(device.device_id, generation, sequence)
+        return result
 
     async def _async_send_command_with_transport_recovery(
         self,
@@ -1844,9 +2036,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         device_id = device.device_id
         generation = self._device_generations.get(device_id, 0)
-        evidence = _CommandEvidence(
-            after=next(self._send_order), params=params, sent_at=dt_util.utcnow()
-        )
+        evidence = _CommandEvidence(params)
         pending = self._command_evidence.setdefault(device_id, [])
         for older in pending:
             if older.params.keys() & params.keys():
@@ -1894,8 +2084,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         attempts=1,
                         generation=generation,
                         evidence=evidence,
+                        resend=True,
                     )
-                except (TimeoutError, aiohttp.ClientConnectionError):
+                except (
+                    _CommandDroppedError,
+                    TimeoutError,
+                    aiohttp.ClientConnectionError,
+                ):
                     if evidence.confirmed:
                         return {}
                     raise err from None
@@ -2180,35 +2375,59 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             _LOGGER.debug("Ignoring older MQTT report for %s", device_id)
             return
         read_echo = event.event.endswith(".getState")
+        hub_time = self._mqtt_event_timestamp(event)
         stale_fields: set[str] = set()
         cached_read = False
+        overtaken = False
+        brought: set[FieldPath] | None = None
         if device.device_type == LOCK_V2_DEVICE_TYPE:
             normalized_event, stale_fields, cached_read = self._order_lock_event(
                 device, event, normalized_event
             )
+        else:
+            normalized_event, brought = self._drop_overtaken_fields(
+                device, normalized_event, hub_time
+            )
+            overtaken = brought is not None
         merged = self._merge_state_payload(
             self._states.get(device_id, {}),
             normalized_event,
         )
         prior = self._states.get(device_id, {})
         state_only = cached_read or "lock" in stale_fields
-        if state_only:
+        contact = False
+        if state_only or overtaken:
             # Rejected operations and MQTT read echoes can contribute unaffected
             # fields, but are not fresh radio contact or proof of an operation.
+            # The update that overtook this one already counted as contact.
             pass
         elif self._record_report_contact(device_id, normalized_event):
-            merged["online"] = True
+            contact = merged["online"] = True
         elif "reportAt" not in normalized_event and "online" not in normalized_event:
             # The report topic is a device-event stream. For payloads without
             # reportAt, a new non-replayed event is the best available contact
             # evidence, but its local receipt time is kept distinct from a
             # device-originated report timestamp.
             if self._record_contact(device_id, dt_util.utcnow(), "mqtt_event"):
-                merged["online"] = True
+                contact = merged["online"] = True
         merged = self._apply_contact_record(device_id, merged)
         merged = self._battery_liveness_state(device_id, merged, prior)
         if state_only and prior.get("online") is False:
             merged["online"] = False
+        if (
+            read_echo
+            and not cached_read
+            and not (
+                contact
+                and self._note_availability(
+                    device_id, True, self._oldest_read_in_flight(device_id)
+                )
+            )
+        ):
+            # The read may have been sent before what last showed the device
+            # online or offline. What the reply says about that is taken from its
+            # HTTP copy, which is ordered.
+            merged = _with_online_of(merged, prior)
         if _went_offline(prior, merged):
             self._log_device_unavailable(
                 device_id, "mqtt", "event", prior, normalized_event
@@ -2231,10 +2450,49 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 # HTTP reply to the same read. Like a read, it supersedes no
                 # reply in flight; the HTTP reply, not the echo, is what can
                 # confirm a command (LockV2 echoes are state_only above).
-                hub_time = self._mqtt_event_timestamp(event)
-                self._note_reported(device_id, normalized_event, hub_time=hub_time)
+                self._note_reported(
+                    device_id, normalized_event, hub_time=hub_time, brought=brought
+                )
                 self._note_command_evidence(device_id, normalized_event, hub_time=hub_time)
             self._dispatch_device_event(device, event.event, event_data)
+
+    def _drop_overtaken_fields(
+        self, device: Device, update: dict[str, Any], hub_time: datetime | None
+    ) -> tuple[dict[str, Any], set[FieldPath] | None]:
+        """Return the part of an MQTT update that no later one has replaced.
+
+        MQTT can deliver updates in another order than the hub sent them. A
+        field that an update sent later has reported already keeps its value;
+        the rest still applies. If there was such an update, also returns the
+        fields that this one still brings, else None: an overtaken update says
+        nothing new about availability. Hub times from before and after the
+        hub's clock was set can't be compared, so then the latest to arrive wins
+        (see also MQTT_OVERTAKEN_MAX). A LockV2 has its own ordering
+        (``_order_lock_event``).
+        """
+        if hub_time is None:
+            return update, None
+        device_id = device.device_id
+        newer = {
+            path
+            for path, report in self._field_reports.get(device_id, {}).items()
+            if report.hub_time is not None
+            and hub_time < report.hub_time <= hub_time + MQTT_OVERTAKEN_MAX
+            and report.clock == self._hub_clock.changes
+        }
+        if not newer:
+            return update, None
+        _LOGGER.debug(
+            "An MQTT update of %s arrived after a later one; keeping %s",
+            device.name,
+            sorted(".".join(path) for path in newer),
+        )
+        kept = _without_fields(update, self._states.get(device_id, {}), newer)
+        for key in ("online", "lastReportedAt"):
+            kept.pop(key, None)
+        return kept, {
+            path for path in _reported_fields(update) if not _touches(path, newer)
+        }
 
     def _order_lock_event(
         self, device: Device, event: DeviceEvent, normalized: dict[str, Any]
@@ -2262,6 +2520,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if hub_time is not None
             and path in marks
             and marks[path][1] is not None
+            and marks[path][2] == self._hub_clock.changes
             and hub_time < marks[path][1]
         }
         if stale:
@@ -2342,6 +2601,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             source = "reportAt"
         if self._record_contact(event.device_id, contact_at, source):
             merged["online"] = True
+            self._note_availability(event.device_id, True, next(self._send_order))
         merged = self._apply_contact_record(event.device_id, merged)
         merged = self._battery_liveness_state(event.device_id, merged, previous)
         if _went_offline(previous, merged):
@@ -3163,6 +3423,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._tracking_started.pop(device_id, None)
         self._live_reads_failing.discard(device_id)
         self._field_reports.pop(device_id, None)
+        self._availability.pop(device_id, None)
+        self._reads_in_flight.pop(device_id, None)
         self._battery_settled.discard(device_id)
         self._applied_reads.pop(device_id, None)
         self._applied_untimed_reads.pop(device_id, None)
@@ -3353,7 +3615,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device = self._devices.get(device_id)
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
-        await self._client.call_method(device, "toggle")
+        generation = self._device_generations.get(device_id, 0)
+        await self._async_call_method(device, generation, "toggle")
 
     async def async_set_attributes(
         self, device_id: str, attributes: dict[str, Any]
@@ -3367,24 +3630,33 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device = self._devices.get(device_id)
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
+        # Taken before waiting for an earlier write: this one, and what confirms
+        # it, are for the device as it is now, not for one added in its place.
+        generation = self._device_generations.get(device_id, 0)
         lock = self._settings_locks.setdefault(device_id, asyncio.Lock())
         async with lock:
-            await self._async_set_attributes_confirmed(device, attributes)
+            await self._async_set_attributes_confirmed(device, generation, attributes)
 
     async def _async_set_attributes_confirmed(
-        self, device: Device, attributes: dict[str, Any]
+        self, device: Device, generation: int, attributes: dict[str, Any]
     ) -> None:
         device_id = device.device_id
         attempts = 3
+        last_error: ApiError | None = None
         for attempt in range(1, attempts + 1):
             try:
-                await self._client.call_method(device, "setAttributes", attributes)
+                await self._async_call_method(
+                    device, generation, "setAttributes", attributes
+                )
                 break
+            except _CommandDroppedError as err:
+                raise last_error or err from None
             except ApiError as err:
                 # Settings writes are idempotent, so the transient hub-to-device
                 # failure is retried the same way setState is.
                 if err.code != TRANSIENT_DEVICE_UNREACHABLE or attempt == attempts:
                     raise
+                last_error = err
                 await asyncio.sleep(1)
 
         # Show only what the lock reports back. The lock can answer getState
@@ -3392,14 +3664,20 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # value, so the readback is retried within a bound. Confirmation
         # comes from the attributes in a fresh reply alone, never from the
         # cache; and nothing is published unless confirmed, so a failed
-        # confirmation can't overwrite newer state with an old reply.
+        # confirmation can't overwrite newer state with an old reply. The lock is
+        # checked as each request goes out, and before its reply is applied.
+        check_device = partial(
+            self._check_device_is_current, device, generation, "the change was confirmed"
+        )
         for attempt in range(1, SETTINGS_READBACK_ATTEMPTS + 1):
             try:
-                state = await self._client.get_state(device)
+                with notify_requests(check_device):
+                    state = await self._client.get_state(device)
             except ApiError as err:
                 if err.code not in (TRANSIENT_DEVICE_UNREACHABLE, DEVICE_BUSY):
                     raise
                 state = None
+            check_device()
             if state is not None:
                 fresh = self._normalize_http_state(state, device)
                 if _attributes_match(fresh, attributes):
@@ -3407,11 +3685,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     # now. The rest of the reply (lock, door) may be older than
                     # an MQTT update that arrived while the read was pending.
                     # A read or MQTT report sent before this confirmation must
-                    # not revert it.
+                    # not revert it. Reports carry the hub's time, so the
+                    # confirmation is placed on the hub's clock too.
                     self._mark_fields(
                         device_id,
                         {f"attributes.{key}" for key in attributes},
-                        dt_util.utcnow(),
+                        self._hub_clock.latest_time_at(monotonic()),
                     )
                     self._update_device_state(
                         device_id, _with_attributes(self._states.get(device_id, {}), attributes)
@@ -3433,7 +3712,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         device = self._devices.get(device_id)
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
-        return await self._client.call_method(device, "userManagement", params)
+        generation = self._device_generations.get(device_id, 0)
+        return await self._async_call_method(device, generation, "userManagement", params)
 
     async def async_send_command(
         self, device_id: str, params: dict[str, Any]

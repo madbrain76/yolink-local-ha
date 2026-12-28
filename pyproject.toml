@@ -5,7 +5,7 @@ description = "Home Assistant integration for YoLink Local Hub devices (MQTT + H
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "aiohttp>=3.9.0",
+    "aiohttp>=3.10.0",
     "paho-mqtt>=2.1.0",
 ]
 

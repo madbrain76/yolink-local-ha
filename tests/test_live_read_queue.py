@@ -13,6 +13,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 import aiohttp
@@ -374,7 +375,11 @@ def test_transport_recovery_does_not_resend_a_command_mqtt_already_shows(
         reads += 1
         if reads == 1:
             deliver_mqtt_report(
-                coordinator, outlet, reported_at=now, power=2, outlet_state="close"
+                coordinator,
+                outlet,
+                reported_at=now + timedelta(seconds=1),
+                power=2,
+                outlet_state="close",
             )
             if readback == "unreachable":
                 raise UNREACHABLE
@@ -1514,7 +1519,7 @@ def test_transport_recovery_confirms_only_from_fresh_switch_fields(
             deliver_mqtt_report(
                 coordinator,
                 outlet,
-                reported_at=now,
+                reported_at=now + timedelta(seconds=1),
                 power=2,
                 outlet_state=None if during_recovery == "power-only report" else "close",
             )
@@ -2317,12 +2322,16 @@ def test_device_added_back_starts_without_the_old_untimed_update(monkeypatch) ->
 
 
 def _switch_event(outlet: Device, state: str, **data: object) -> DeviceEvent:
-    """An Outlet.StatusChange, which carries no report time."""
+    """An Outlet.StatusChange, which carries no report time.
+
+    The hub stamps it a tenth of a second from now: a device takes that long to
+    answer a command, and a stamp from the moment of sending would prove nothing.
+    """
     return DeviceEvent.from_payload(
         {
             "deviceId": outlet.device_id,
             "event": "Outlet.StatusChange",
-            "time": int(datetime.now(UTC).timestamp() * 1000),
+            "time": int(datetime.now(UTC).timestamp() * 1000) + 100,
             "data": {"state": state, **data},
         }
     )
@@ -2561,7 +2570,7 @@ def test_check_read_answered_from_an_older_report_confirms_nothing(
     now = datetime.fromisoformat(reply["reportAt"]) + timedelta(hours=2)
     _pin_clock(monkeypatch, now)
     if reported == "after the command":
-        reply["reportAt"] = (now + timedelta(seconds=2)).isoformat()
+        reply["reportAt"] = (datetime.now(UTC) + timedelta(seconds=2)).isoformat()
     coordinator = make_coordinator()
     valve = make_device(device_type="WaterMeterController", model="YS5009-UC")
     coordinator._devices[valve.device_id] = valve
@@ -2661,14 +2670,15 @@ def test_coordinator_places_reports_on_the_clock_its_client_learns(monkeypatch) 
         "custom_components.yolocal.coordinator.aiohttp.ClientSession", lambda: session
     )
 
-    async def scenario() -> timedelta:
+    async def scenario() -> datetime:
         coordinator = await create_coordinator(
             SimpleNamespace(), "127.0.0.1", "client", "secret", "entry", "net"
         )
         await coordinator._client.get_devices()
-        return coordinator._hub_clock.time_at(now) - now
+        return coordinator._hub_clock.latest_time_at(monotonic())
 
-    assert timedelta(seconds=85) < asyncio.run(scenario()) <= timedelta(seconds=90)
+    ahead = asyncio.run(scenario()) - now
+    assert timedelta(seconds=89.9) < ahead < timedelta(seconds=95)
 
 
 def test_dated_report_confirms_nothing_while_the_hub_clock_is_unknown(monkeypatch) -> None:
@@ -2679,7 +2689,7 @@ def test_dated_report_confirms_nothing_while_the_hub_clock_is_unknown(monkeypatc
     coordinator._hub_clock = HubClock()
     outlet = _outlet()
     coordinator._devices[outlet.device_id] = outlet
-    evidence = _CommandEvidence(after=0, params={"state": "open"}, sent_at=now)
+    evidence = _CommandEvidence({"state": "open"}, after=0, sent_at=monotonic())
     coordinator._command_evidence[outlet.device_id] = [evidence]
 
     coordinator._on_device_event(_switch_event(outlet, "open"))
