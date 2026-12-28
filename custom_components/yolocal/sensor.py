@@ -46,6 +46,8 @@ METER_UNIT_LITERS: dict[int, float] = {
 # WaterMeterController models that send dailyUsage as a bare count, so they have
 # no Daily usage count.
 BARE_DAILY_USAGE_MODELS = ("YS5018",)
+# WaterMeterController models that report a temperature.
+WATER_METER_TEMPERATURE_MODELS = ("YS5018",)
 
 
 def is_steps_per_unit_model(model: str | None) -> bool:
@@ -56,6 +58,11 @@ def is_steps_per_unit_model(model: str | None) -> bool:
 def sends_bare_daily_usage(model: str | None) -> bool:
     """Return whether the hub identifies a model that has no Daily usage count."""
     return model is not None and model.startswith(BARE_DAILY_USAGE_MODELS)
+
+
+def reports_temperature(model: str | None) -> bool:
+    """Return whether the hub identifies a water meter with a temperature (YS5018-UC)."""
+    return model is not None and model.startswith(WATER_METER_TEMPERATURE_MODELS)
 
 
 def water_meter_volume(
@@ -234,7 +241,7 @@ def build_sensor_entities(
             )
             if not (bare_daily_usage and key == "times")
         )
-        if is_steps_per_unit_model(device.model):
+        if reports_temperature(device.model):
             entities.append(YoLocalTemperatureSensor(coordinator, device))
 
     return entities
@@ -446,8 +453,12 @@ class YoLocalLastReportedSensor(YoLocalEntity, SensorEntity):
 
 
 class YoLocalSignalStrengthSensor(YoLocalEntity, SensorEntity):
-    """LoRa signal strength between a YoLink device and the hub."""
+    """LoRa signal strength between a YoLink device and the hub.
 
+    Disabled by default: it changes with most reports, and some hubs only send 0.
+    """
+
+    _attr_entity_registry_enabled_default = False
     _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
@@ -462,7 +473,7 @@ class YoLocalSignalStrengthSensor(YoLocalEntity, SensorEntity):
     @property
     def native_value(self) -> int | None:
         """Return the signal in dBm. Some hubs send 0, which means not measured."""
-        lora_info = self.state_value("loraInfo", fallback=True)
+        lora_info = self.device_state.get("loraInfo")
         signal = lora_info.get("signal") if isinstance(lora_info, dict) else None
         if not isinstance(signal, (int, float)) or isinstance(signal, bool):
             return None

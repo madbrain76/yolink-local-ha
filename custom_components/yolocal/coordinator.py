@@ -236,11 +236,12 @@ FieldMark = tuple[float, datetime | None]
 
 
 def _lock_field_paths(state: dict[str, Any]) -> set[str]:
-    """The LockV2 fields a payload reports: lock, door and each setting."""
+    """The LockV2 fields a payload reports: lock, door, each setting and loraInfo."""
+    paths = {"loraInfo"} & state.keys()
     nested = state.get("state")
     if not isinstance(nested, dict):
-        return set()
-    paths = {field for field in LOCK_STATE_FIELDS if field in nested}
+        return paths
+    paths.update(field for field in LOCK_STATE_FIELDS if field in nested)
     attributes = nested.get("attributes")
     if isinstance(attributes, dict):
         paths.update(f"attributes.{key}" for key in attributes)
@@ -251,6 +252,9 @@ def _keep_current_fields(
     incoming: dict[str, Any], current: dict[str, Any], paths: set[str]
 ) -> dict[str, Any]:
     """Keep stale fields and settings omitted from a partial LockV2 reply."""
+    if "loraInfo" in paths:
+        incoming = {key: value for key, value in incoming.items() if key != "loraInfo"}
+        paths = paths - {"loraInfo"}
     nested = incoming.get("state")
     if not isinstance(nested, dict):
         return incoming
@@ -288,7 +292,8 @@ def _keep_current_fields(
 # WaterMeterController attributes its readings are converted with.
 WATER_METER_CONVERSION_ATTRIBUTES = ("meterStepFactor", "meterUnit")
 # Device types whose readings and entities depend on the model: how a
-# WaterMeterController's meter converts, and whether it has a Daily usage count.
+# WaterMeterController's meter converts, and whether it has a Daily usage count
+# and a Temperature.
 MODEL_DEPENDENT_DEVICE_TYPES = frozenset({"WaterMeterController"})
 
 
@@ -379,8 +384,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # entities can read it during that same state update.
         self._applying_events: dict[str, tuple[str, dict[str, Any]]] = {}
         # LockV2 reads (getState over HTTP or MQTT) carry no report time, so
-        # the latest MQTT operation event that reported the lock or door is
-        # remembered: local receipt time, and hub send time when present.
+        # the latest MQTT event that reported each field (lock, door, a
+        # setting, loraInfo) is remembered: local receipt time, and hub send
+        # time when present.
         self._field_marks: dict[str, dict[str, FieldMark]] = {}
         self._settings_locks: dict[str, asyncio.Lock] = {}
         self._contact_events: dict[str, str] = {}
@@ -918,7 +924,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     ) -> dict[str, Any]:
         """Keep LockV2 fields that changed after an HTTP read was sent.
 
-        Each of lock, door and every setting is checked on its own, so a read
+        Each of lock, door, loraInfo and every setting is checked on its own, so a read
         that predates a lock-only event still applies its door reading.
         """
         if device.device_type != LOCK_V2_DEVICE_TYPE:
@@ -2103,12 +2109,20 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             merged_state["online"] = True
 
     def _sanitize_state_payload(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Remove inaccurate fields from a state payload."""
+        """Remove inaccurate fields from a state payload; keep loraInfo in one place.
+
+        Payloads carry loraInfo beside `state` or inside it. It is always kept
+        beside it, so a newer one replaces the last one, wherever that was. In
+        a payload with both, the one beside `state` counts.
+        """
         sanitized = dict(state)
         sanitized.pop("batteryType", None)
         nested_state = sanitized.get("state")
         if isinstance(nested_state, dict):
-            sanitized["state"] = self._sanitize_nested_state(nested_state)
+            nested_state = self._sanitize_nested_state(nested_state)
+            if "loraInfo" in nested_state:
+                sanitized.setdefault("loraInfo", nested_state.pop("loraInfo"))
+            sanitized["state"] = nested_state
         return sanitized
 
     def _sanitize_nested_state(self, state: dict[str, Any]) -> dict[str, Any]:
