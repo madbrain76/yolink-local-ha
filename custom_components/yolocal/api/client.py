@@ -28,21 +28,29 @@ CLOCK_DRIFT = 0.001
 _request_listener: ContextVar[Callable[[], None] | None] = ContextVar(
     "yolocal_request_listener", default=None
 )
+_reply_listener: ContextVar[Callable[[datetime | None], None] | None] = ContextVar(
+    "yolocal_reply_listener", default=None
+)
 
 
 @contextmanager
-def notify_requests(listener: Callable[[], None]) -> Iterator[None]:
+def notify_requests(
+    listener: Callable[[], None],
+    replied: Callable[[datetime | None], None] | None = None,
+) -> Iterator[None]:
     """Call ``listener`` right before each HTTP request sent in this context.
 
     One client call can send several requests, because reads are retried after
     transport errors. The caller learns when the one that was answered went out,
-    and can stop a request by raising from ``listener``.
+    and can stop a request by raising from ``listener``. ``replied`` is called
+    with the hub's time of each reply, errors included.
     """
-    token = _request_listener.set(listener)
+    token, reply_token = _request_listener.set(listener), _reply_listener.set(replied)
     try:
         yield
     finally:
         _request_listener.reset(token)
+        _reply_listener.reset(reply_token)
 
 
 class ApiError(Exception):
@@ -111,6 +119,16 @@ class HubClock:
         if (ahead := self._ahead_at(local_time)) is None:
             return None
         return datetime.fromtimestamp(local_time + ahead[1], UTC)
+
+    def earliest_time_at(self, local_time: float) -> datetime | None:
+        """Return the earliest time the hub can have stamped at a local time.
+
+        Anything it stamped with an earlier one is sure to be from before that
+        local time. None while no reply has shown the hub's time.
+        """
+        if (ahead := self._ahead_at(local_time)) is None:
+            return None
+        return datetime.fromtimestamp(local_time + ahead[0] - HUB_TIME_RESOLUTION, UTC)
 
 
 class YoLinkClient:
@@ -249,7 +267,10 @@ class YoLinkClient:
                 await asyncio.sleep(TRANSPORT_RETRY_DELAY)
                 continue
 
-            self._clock.note_reply(mqtt_packet_time(result), sent_at, monotonic())
+            hub_time = mqtt_packet_time(result)
+            self._clock.note_reply(hub_time, sent_at, monotonic())
+            if (replied := _reply_listener.get()) is not None:
+                replied(hub_time)
             if result.get("code") != "000000":
                 raise ApiError(
                     code=str(result.get("code", "")),

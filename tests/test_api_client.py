@@ -182,6 +182,25 @@ def test_hub_clock_gives_the_latest_time_the_replies_allow() -> None:
     assert clock.changes == 1
 
 
+def test_hub_clock_gives_the_earliest_time_the_replies_allow() -> None:
+    """Whatever the hub stamped before that is from before a moment.
+
+    The hub cuts its times to whole milliseconds, so what it stamps at that very
+    moment can look up to a millisecond older.
+    """
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock = HubClock()
+    assert clock.earliest_time_at(0) is None
+    # Stamped 60 s past noon at any point of the 200 ms the request took: at the
+    # earliest reading of its clock, only as the reply came in.
+    clock.note_reply(noon + timedelta(seconds=60), 0, 0.2)
+    earliest = (clock.earliest_time_at(0.2) - noon).total_seconds()
+    assert earliest == pytest.approx(60 - 0.001, abs=0.0001)
+    # The clocks may have drifted by a millisecond for every second since.
+    earliest = (clock.earliest_time_at(100.2) - noon).total_seconds()
+    assert earliest == pytest.approx(160 - 0.001 - 0.1, abs=0.0001)
+
+
 def test_read_request_fails_over_to_secondary_host() -> None:
     """Read-only API retries should switch from primary to secondary host."""
     old_delay = client_module.TRANSPORT_RETRY_DELAY
