@@ -6,11 +6,12 @@ import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiohttp
 
-from ..const import API_ENDPOINT
+from ..const import API_ENDPOINT, mqtt_packet_time
 from .auth import TokenManager
 from .device import Device
 
@@ -27,7 +28,8 @@ def notify_requests(listener: Callable[[], None]) -> Iterator[None]:
     """Call ``listener`` right before each HTTP request sent in this context.
 
     One client call can send several requests, because reads are retried after
-    transport errors. The caller learns when the one that was answered went out.
+    transport errors. The caller learns when the one that was answered went out,
+    and can stop a request by raising from ``listener``.
     """
     token = _request_listener.set(listener)
     try:
@@ -48,6 +50,40 @@ class ApiError(Exception):
         super().__init__(f"{prefix}: {code} {desc}".strip())
 
 
+class HubClock:
+    """The hub's clock, as its API replies show it.
+
+    Device reports carry the hub's time, which can be ahead of or behind Home
+    Assistant's. The hub stamps every reply, errors included, as it answers, so
+    each one shows the difference to within the time the request took. A change
+    of either clock shows in the next reply.
+    """
+
+    def __init__(self) -> None:
+        """Start without knowing the hub's time."""
+        self._ahead: timedelta | None = None
+
+    def note_reply(
+        self, hub_time: datetime | None, sent_at: datetime, received_at: datetime
+    ) -> None:
+        """Learn from a reply; keep what is known if the reply agrees with it."""
+        if hub_time is None:
+            return
+        least, most = hub_time - received_at, hub_time - sent_at
+        if self._ahead is None or not least <= self._ahead <= most:
+            self._ahead = least
+
+    def time_at(self, local_time: datetime) -> datetime | None:
+        """Return the hub's time at a Home Assistant time, or None if unknown.
+
+        In whole milliseconds, like the times the hub gives.
+        """
+        if self._ahead is None:
+            return None
+        hub_time = local_time + self._ahead
+        return hub_time.replace(microsecond=hub_time.microsecond // 1000 * 1000)
+
+
 class YoLinkClient:
     """HTTP client for YoLink Local Hub."""
 
@@ -58,13 +94,15 @@ class YoLinkClient:
         session: aiohttp.ClientSession,
         port: int = 1080,
         hosts: Sequence[str] | None = None,
+        clock: HubClock | None = None,
     ) -> None:
-        """Initialize the client."""
+        """Initialize the client; ``clock`` learns the hub's time from its replies."""
         self._hosts = tuple(dict.fromkeys(hosts or [host]))
         self._host_index = 0
         self._port = port
         self._token_manager = token_manager
         self._session = session
+        self._clock = clock or HubClock()
 
     @property
     def host(self) -> str:
@@ -158,6 +196,7 @@ class YoLinkClient:
 
             if (listener := _request_listener.get()) is not None:
                 listener()
+            sent_at = datetime.now(UTC)
             # Redirects can replay a non-idempotent device command.
             try:
                 async with self._session.post(
@@ -181,6 +220,7 @@ class YoLinkClient:
                 await asyncio.sleep(TRANSPORT_RETRY_DELAY)
                 continue
 
+            self._clock.note_reply(mqtt_packet_time(result), sent_at, datetime.now(UTC))
             if result.get("code") != "000000":
                 raise ApiError(
                     code=str(result.get("code", "")),

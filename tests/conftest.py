@@ -193,6 +193,9 @@ def _install_homeassistant_stubs() -> None:
             self.data = data
             self.last_update_success = True
             self.last_exception = None
+            self.async_update_listeners()
+
+        def async_update_listeners(self):
             for listener in list(self._listeners):
                 listener()
 

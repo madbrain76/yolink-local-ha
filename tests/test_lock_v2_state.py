@@ -710,6 +710,63 @@ def test_lock_command_check_read_confirms_after_its_mqtt_echo(monkeypatch) -> No
     assert writes == [{"state": {"lock": "locked"}}]
 
 
+@pytest.mark.parametrize("newer", ["read echo", "read sent later"])
+def test_lock_command_is_resent_when_a_newer_read_contradicts_the_check_read(
+    monkeypatch, newer: str
+) -> None:
+    """A reply whose lock value is rejected as older confirms nothing.
+
+    The lock command times out. While its check read is in flight, a newer read
+    shows the lock unlocked, on MQTT or as the reply to a poll, and the cache
+    keeps that over the check reply, which says locked. What the cache rejected
+    can't confirm the command either.
+    """
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+    coordinator, device, mqtt = lock_harness()
+    coordinator._states[device.device_id] = {
+        "online": True,
+        "state": {"lock": "unlocked", "door": "closed"},
+    }
+    writes: list[dict] = []
+
+    async def set_state(_device, params):
+        writes.append(params)
+        if len(writes) == 1:
+            raise TimeoutError
+        return {}
+
+    unlocked = {"state": {"lock": "unlocked", "door": "closed"}}
+    reads = 0
+
+    async def get_state(_device):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            return {"online": True, **unlocked}
+        if newer == "read echo":
+            mqtt(payload={"event": "LockV2.getState", "data": unlocked})
+        else:
+            await coordinator._async_update_data()
+        return {"online": True, "state": {"lock": "locked", "door": "closed"}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, set_state=set_state, switch_host=lambda: None
+    )
+
+    asyncio.run(
+        coordinator._async_send_command_with_transport_recovery(
+            device, {"state": {"lock": "locked"}}
+        )
+    )
+
+    assert lock_of(coordinator, device) == "unlocked"
+    assert writes == [{"state": {"lock": "locked"}}] * 2
+
+
 def test_lock_command_is_resent_when_a_newer_unlock_contradicts_the_check_read(
     monkeypatch,
 ) -> None:

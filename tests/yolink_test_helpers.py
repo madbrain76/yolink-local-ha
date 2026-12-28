@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+from custom_components.yolocal.api.client import HubClock
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.coordinator import YoLocalCoordinator
@@ -39,6 +40,14 @@ def make_device(
     )
 
 
+def make_hub_clock(*, ahead: float = 0) -> HubClock:
+    """Create a hub clock that a reply showed to be ``ahead`` seconds ahead of HA's."""
+    clock = HubClock()
+    now = datetime.now(UTC)
+    clock.note_reply(now + timedelta(seconds=ahead), now, now)
+    return clock
+
+
 def make_coordinator() -> YoLocalCoordinator:
     """Create a coordinator with stub dependencies."""
     scheduled_coroutines: list[object] = []
@@ -66,6 +75,7 @@ def make_coordinator() -> YoLocalCoordinator:
         session=session,
         config_entry_id="entry",
         net_id="net",
+        hub_clock=make_hub_clock(),
     )
 
 

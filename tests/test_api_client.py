@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import aiohttp
 import pytest
@@ -10,7 +11,7 @@ from yolink_test_helpers import make_app_eui, make_device, make_device_id
 
 import custom_components.yolocal.api.client as client_module
 from custom_components.yolocal.api.auth import TokenManager
-from custom_components.yolocal.api.client import ApiError, YoLinkClient
+from custom_components.yolocal.api.client import ApiError, HubClock, YoLinkClient
 
 
 class FakeApiResponse:
@@ -123,6 +124,45 @@ def test_set_state_does_not_retry_transport_disconnect() -> None:
         raise AssertionError("expected ServerDisconnectedError")
 
     assert len(session.posts) == 1
+
+
+@pytest.mark.parametrize("code", ["000000", "000201"])
+def test_every_hub_reply_shows_the_hub_time(code: str) -> None:
+    """The client learns the hub's clock from replies, error replies included."""
+    now = datetime.now(UTC)
+    clock = HubClock()
+    reply = {"code": code, "data": {}, "time": int(now.timestamp() * 1000) + 90_000}
+    client = YoLinkClient(
+        "hub.local", FakeTokenManager(), FakeSession([FakeApiResponse(reply)]), clock=clock
+    )
+    device = make_device(device_id=make_device_id("outlet"), device_type="Outlet")
+
+    assert clock.time_at(now) is None
+    try:
+        asyncio.run(client.set_state(device, {"state": "closed"}))
+    except ApiError:
+        assert code == "000201"
+
+    ahead = clock.time_at(now) - now
+    assert timedelta(seconds=85) < ahead <= timedelta(seconds=90)
+
+
+def test_hub_clock_keeps_the_closest_reading_until_a_reply_contradicts_it() -> None:
+    """A slow reply agrees with what a quick one showed; a changed clock doesn't."""
+    start = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+
+    def at(seconds: float) -> datetime:
+        return start + timedelta(seconds=seconds)
+
+    clock = HubClock()
+    clock.note_reply(None, at(0), at(0))  # A reply without a time shows nothing.
+    assert clock.time_at(start) is None
+    clock.note_reply(at(60.01), at(0), at(0.02))  # The hub is 60 s ahead.
+    assert clock.time_at(start) == at(59.99)
+    clock.note_reply(at(64), at(1), at(6))  # Handled 2 s late by Home Assistant.
+    assert clock.time_at(start) == at(59.99)
+    clock.note_reply(at(10), at(10), at(10))  # The hub's clock was corrected.
+    assert clock.time_at(start) == start
 
 
 def test_read_request_fails_over_to_secondary_host() -> None:
