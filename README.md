@@ -60,6 +60,7 @@ This project includes additional entities and diagnostics, not available in the 
 - DoorSensor: `Alert interval`, `Delay`, `Open remind delay`
 - LockV2: `Activity` and `Doorbell` events, `Door` (models with a door sensor), `Auto-lock delay`, `Sound level`, `Door handing`, `Set button`, `Open remind delay`
 - LeakSensor: `Detector error`, `Device temperature`, `Freeze error`, `Reminder`
+  - The sensor itself reads `alert` as wet and `normal` as dry, the two states captured from a real one. Any other state shows as unknown; please open an issue with a capture if yours reports one.
 - MotionSensor : `Alert interval`, `Device temperature`, `LED alarm`, `No-motion delay`, `Sensitivity`
 - Outlet: `Power`, `Energy`
 - TempSensor : `Continuous alert interval`, `High humidity` (bug), `High temperature`, `Low humidity` (bug), `Low temperature`, `Temperature correction`

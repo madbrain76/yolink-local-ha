@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.helpers.entity import EntityCategory
@@ -11,6 +14,8 @@ from custom_components.yolocal.binary_sensor import (
     YoLocalBinarySensor,
     YoLocalWaterMeterAlarmSensor,
 )
+
+CAPTURES = Path(__file__).resolve().parents[1] / "captures/devices"
 
 
 def _coordinator_with(device, payload: dict):
@@ -47,49 +52,61 @@ def test_only_the_leak_alarm_is_a_moisture_sensor() -> None:
         assert entity._attr_entity_category == EntityCategory.DIAGNOSTIC
 
 
+def _leak_capture(name: str) -> dict:
+    return json.loads((CAPTURES / "LeakSensor-1" / name).read_text())
+
+
 @pytest.mark.parametrize(
-    ("state", "wet"), [("normal", False), ("alert", True), ("full", True), (None, None)]
+    ("name", "wet"), [("mqtt_0012.json", True), ("mqtt_0013.json", False)]
 )
-def test_leak_sensor_reads_alert_and_full_as_wet(state, wet) -> None:
-    """Both states the cloud integration reads as wet are wet here."""
+def test_captured_leak_reports_are_wet_or_dry(name, wet) -> None:
+    """A real sensor sends "alert" when wet and "normal" when dry, in reports and reads."""
+    report = _leak_capture(name)["mqtt_payload"]
+    device = make_device(device_type="LeakSensor")
+    coordinator = _coordinator_with(device, _leak_capture("http_initial.json")["response"]["data"])
+    sensor = YoLocalBinarySensor(coordinator, device)
+    assert sensor.is_on is False
+    coordinator._states[device.device_id] = coordinator._merge_device_state(
+        device.device_id, report["data"]
+    )
+    assert sensor.is_on is wet
+    read = _leak_capture(f"http_after_{name}")["response"]["data"]
+    assert YoLocalBinarySensor(_coordinator_with(device, read), device).is_on is wet
+
+
+@pytest.mark.parametrize("state", ["full", "dry", "", "ALERT", "error", None, 0, False, []])
+def test_unrecognized_leak_state_is_unknown_not_dry(state) -> None:
+    """Only the captured dry state reads as dry."""
     device = make_device(device_type="LeakSensor")
     sensor = YoLocalBinarySensor(_coordinator_with(device, {"state": {"state": state}}), device)
-    assert sensor.is_on is wet
-
-
-@pytest.mark.parametrize("device_type", ["DoorSensor", "MotionSensor", "VibrationSensor"])
-def test_full_means_nothing_on_other_sensors(device_type) -> None:
-    """The extra wet state belongs to the leak sensor only."""
-    device = make_device(device_type=device_type)
-    sensor = YoLocalBinarySensor(_coordinator_with(device, {"state": {"state": "full"}}), device)
+    assert sensor.is_on is None
+    # A later known state is read again.
+    sensor.coordinator._states[device.device_id] = {"state": {"state": "normal"}}
     assert sensor.is_on is False
 
 
+@pytest.mark.parametrize("payload", [{}, {"state": {"battery": 4}}, {"online": True}])
 @pytest.mark.parametrize(
-    ("state", "alarm_state", "available"),
-    [
-        ("normal", {"detectorError": False}, True),
-        ("normal", {"detectorError": True}, False),
-        ("alert", {"detectorError": True}, True),
-        ("full", {"detectorError": True}, True),
-        ("normal", {"freezeError": True}, True),
-        ("normal", None, True),
-    ],
+    "device_type", ["DoorSensor", "LeakSensor", "MotionSensor", "VibrationSensor"]
 )
-def test_leak_sensor_with_a_broken_detector_is_not_shown_as_dry(
-    state, alarm_state, available
-) -> None:
-    """A dry report counts only from a working detector; a wet one always does."""
-    device = make_device(device_type="LeakSensor")
-    payload = {"online": True, "state": {"state": state}}
-    if alarm_state is not None:
-        payload["state"]["alarmState"] = alarm_state
-    sensor = YoLocalBinarySensor(_coordinator_with(device, payload), device)
-    assert sensor.available is available
+def test_a_state_that_was_not_reported_is_unknown(device_type, payload) -> None:
+    """Without a state the sensor is neither closed, dry nor quiet."""
+    device = make_device(device_type=device_type)
+    assert YoLocalBinarySensor(_coordinator_with(device, payload), device).is_on is None
 
 
-def test_offline_leak_sensor_stays_unavailable() -> None:
-    """A wet report does not make an offline sensor available."""
-    device = make_device(device_type="LeakSensor")
-    payload = {"online": False, "state": {"state": "alert", "alarmState": {"detectorError": True}}}
-    assert YoLocalBinarySensor(_coordinator_with(device, payload), device).available is False
+@pytest.mark.parametrize(
+    ("device_type", "on_state"),
+    [("DoorSensor", "open"), ("MotionSensor", "alert"), ("VibrationSensor", "alert")],
+)
+def test_other_sensors_read_their_states_as_before(device_type, on_state) -> None:
+    """The recognized dry state is a leak sensor rule; the others are on or off."""
+    device = make_device(device_type=device_type)
+
+    def is_on(state: str) -> bool | None:
+        coordinator = _coordinator_with(device, {"state": {"state": state}})
+        return YoLocalBinarySensor(coordinator, device).is_on
+
+    assert is_on(on_state) is True
+    assert is_on("closed") is False
+    assert is_on("normal") is False

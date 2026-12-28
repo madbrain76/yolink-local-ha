@@ -23,12 +23,17 @@ DEVICE_TYPE_TO_CLASS = {
     "VibrationSensor": BinarySensorDeviceClass.VIBRATION,
 }
 
-DEVICE_TYPE_TO_ON_STATES = {
-    "DoorSensor": ("open",),
-    # Home Assistant's YoLink cloud integration reads both as wet.
-    "LeakSensor": ("alert", "full"),
-    "MotionSensor": ("alert",),
-    "VibrationSensor": ("alert",),
+DEVICE_TYPE_TO_ON_STATE = {
+    "DoorSensor": "open",
+    "LeakSensor": "alert",
+    "MotionSensor": "alert",
+    "VibrationSensor": "alert",
+}
+
+# Device types with a known "off" state. Any state other than these two shows as
+# unknown, so a leak sensor never reads as dry from a state nobody has captured.
+DEVICE_TYPE_TO_OFF_STATE = {
+    "LeakSensor": "normal",
 }
 
 # WaterMeterController alarm flags differ by model. The YS5018-UC set comes from
@@ -176,7 +181,8 @@ class YoLocalBinarySensor(YoLocalEntity, BinarySensorEntity):
         """Initialize the sensor."""
         super().__init__(coordinator, device)
         self._attr_device_class = DEVICE_TYPE_TO_CLASS.get(device.device_type)
-        self._on_states = DEVICE_TYPE_TO_ON_STATES.get(device.device_type, ("open",))
+        self._on_state = DEVICE_TYPE_TO_ON_STATE.get(device.device_type, "open")
+        self._off_state = DEVICE_TYPE_TO_OFF_STATE.get(device.device_type)
 
     @property
     def is_on(self) -> bool | None:
@@ -189,23 +195,11 @@ class YoLocalBinarySensor(YoLocalEntity, BinarySensorEntity):
             # Nothing reported yet. The fallback then finds the nested block
             # itself, which must not read as closed or dry.
             return None
-        return sensor_state in self._on_states
-
-    @property
-    def available(self) -> bool:
-        """Return False while a leak sensor can't tell whether it is dry.
-
-        With a detector error the sensor still sends "normal", which would show
-        as dry. A wet report is kept: a doubtful warning is better than none.
-        """
-        if not super().available:
-            return False
-        alarm_state = self.state_value("alarmState")
-        return (
-            not isinstance(alarm_state, dict)
-            or alarm_state.get("detectorError") is not True
-            or self.is_on is True
-        )
+        if sensor_state == self._on_state:
+            return True
+        if self._off_state is not None and sensor_state != self._off_state:
+            return None
+        return False
 
     @property
     def extra_state_attributes(self) -> dict[str, any]:
