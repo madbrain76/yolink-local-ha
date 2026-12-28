@@ -327,6 +327,34 @@ def _with_attributes(state: dict[str, Any], confirmed: dict[str, Any]) -> dict[s
     return {**state, "state": nested}
 
 
+def _drop_rate_of_another_setup(
+    existing: dict[str, Any], incoming: dict[str, Any], merged: dict[str, Any]
+) -> None:
+    """Forget a cached flowRate once an update changes the unit it was measured in.
+
+    An update can bring a new meter unit or step factor without a rate. The rate
+    is then unknown until the meter reports the next one.
+    """
+
+    def nested(state: dict[str, Any]) -> dict[str, Any]:
+        value = state.get("state")
+        return value if isinstance(value, dict) else {}
+
+    def setup(state: dict[str, Any]) -> tuple[Any, Any]:
+        attributes = nested(state).get("attributes")
+        known = attributes if isinstance(attributes, dict) else {}
+        return known.get("meterUnit"), known.get("meterStepFactor")
+
+    if (
+        "flowRate" in nested(merged)
+        and "flowRate" not in nested(incoming)
+        and setup(existing) != setup(merged)
+    ):
+        merged["state"] = {
+            key: value for key, value in nested(merged).items() if key != "flowRate"
+        }
+
+
 class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     """Coordinator for YoLink Local devices.
 
@@ -2064,6 +2092,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         elif merged_nested_state is not None:
             merged_state["state"] = merged_nested_state
         self._merge_thsensor_measurements(existing_state, incoming_state, merged_state)
+        _drop_rate_of_another_setup(existing_state, incoming_state, merged_state)
         self._apply_event_availability(existing_state, incoming_state, merged_state)
         return merged_state
 

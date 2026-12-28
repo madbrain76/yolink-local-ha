@@ -226,6 +226,8 @@ def build_sensor_entities(
         if _lock_has_open_remind(coordinator, device):
             entities.append(YoLocalLockOpenRemindSensor(coordinator, device))
     elif device.device_type == "WaterMeterController":
+        if is_steps_per_unit_model(device.model):
+            entities.append(YoLocalWaterFlowRateSensor(coordinator, device))
         bare_daily_usage = sends_bare_daily_usage(device.model)
         entities.extend(
             YoLocalWaterMeterReadingSensor(coordinator, device, key, name, parent)
@@ -238,8 +240,6 @@ def build_sensor_entities(
             )
             if not (bare_daily_usage and key == "times")
         )
-        if is_steps_per_unit_model(device.model):
-            entities.append(YoLocalWaterFlowRateSensor(coordinator, device))
 
     return entities
 

@@ -1,6 +1,6 @@
 # WaterMeterController-2: YS5018-UC FlowSmart All-in-One
 
-Model YS5018-UC (reported by `tests/list_yolink_devices.py`; `appEui` is redacted here), device firmware `1816`, YoLink Local Hub YS1606-UC. Read-only captures from `tests/capture_yolink_payloads.py`: no valve command was sent, and no alarm was triggered or observed. Two sessions:
+Model YS5018-UC (reported by `tests/list_yolink_devices.py`; `appEui` is redacted here), device firmware `1816`, YoLink Local Hub YS1606-UC. Read-only captures from `tests/capture_yolink_payloads.py`: no valve command was sent, and no alarm was triggered or observed. Sessions A and B; session C is under [Flow rate check](#flow-rate-check):
 
 - **Session A** (2026-12-01): device list entry and a successful HTTP `getState`.
 - **Session B** (2026-12-09, 900 s, `YOLINK_WATER_5018_SERIAL`): a faucet was run twice, briefly. The script named the device `WaterMeterController-1`; it is renamed to `WaterMeterController-2` in every file here because `WaterMeterController-1` is the YS5009-UC capture.
@@ -22,12 +22,28 @@ What the captures show:
 - **Units:** `meterStepFactor` 10 is steps per unit on this model. `state.meter` / 10 is liters, matching the YoLink cloud integration at both points of session B (and session A: 2545096 → 254,509.6 L, shown there as 67,234 gal).
 - **Usage counts the same raw steps as the meter.** `recentUsage.amount` is the raw step count of the last flow run (11, then 20). `dailyUsage` is a bare integer, not the `{amount, times}` object the YS5009-UC sends, and it rose step for step with `state.meter` (4610 → 4641 while the meter rose 31 steps).
 - **Every `Report` is a full payload.** All of them carry `attributes` (including `meterUnit` and `meterStepFactor`), the whole `alarm` object, `recentUsage` and `dailyUsage`. No partial report was seen.
-- `flowRate` counts 0.1 L/min with this setup (`meterUnit` 3, `meterStepFactor` 10), so 32 is 3.2 L/min. Whether it follows another unit or step factor is not known. These two short runs averaged about 2.3 and 2.4 L/min by meter count, start and stop included. A later check on the same meter settled the unit; see [Flow rate check](#flow-rate-check).
+- `flowRate` counts 0.1 L/min with this setup (`meterUnit` 3, `meterStepFactor` 10), so 32 is 3.2 L/min. Whether it follows another unit or step factor is not known. These two short runs averaged about 2.3 and 2.4 L/min by meter count, start and stop included. Two later checks on the same meter settled the unit; see [Flow rate check](#flow-rate-check).
 - `devNetType` is `D`. The YS5009-UC in `WaterMeterController-1` is `A`.
 - **Not captured:** alarm transitions and valve commands.
 - **Refused reads:** during session B, Home Assistant's own integration was polling the hub. 10 of the script's 13 HTTP reads came back `000201` (Cannot connect to the device) or `020104` (Device is busy), so only the successful pair is included. The hub answers live reads for this device one at a time.
 
 ## Flow rate check
+
+### Session C: a steady run, with captures
+
+`flow_run/` (2026-12-27): five consecutive messages for this device, about 12 minutes of steady flow with its start and stop. A passive listener on the report topic recorded them; the two `getState` messages are the hub's MQTT copies of Home Assistant's own polls, so there are no HTTP captures for this session. `meterStepFactor` is 10 and `meterUnit` 3 in all five.
+
+| File | Seconds | Event | `meter` | `flowRate` | `waterFlowing` | `Flow rate` in Home Assistant |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mqtt_0001.json` | 0.0 | Report | 2710012 | 0 | true | 0 |
+| `mqtt_0002.json` | 0.8 | Report | 2710012 | 76 | true | 7.6 L/min |
+| `mqtt_0003.json` | 155.6 | getState | 2710199 | 72 | true | 7.2 L/min |
+| `mqtt_0004.json` | 456.2 | getState | 2710553 | 69 | true | 6.9 L/min |
+| `mqtt_0005.json` | 718.8 | Report | 2710846 | 0 | false | 0 |
+
+Read as steps per minute, the rates predict 191, 353 and 302 steps for the three intervals after `mqtt_0002.json`; `meter` rose 187, 354 and 293. That is 846 against 834 (83.4 L) over the run, or 1.4% too many, with the end of the flow included. As gallons per hour they would predict 534. The last column is the sensor's history for the same run, converted from gal/min, the unit it was set to show.
+
+### 2026-12-21: two short runs
 
 Values seen on the report topic on 2026-12-21 while water ran twice, with a `getState` read about every 10 s. Only these fields were recorded, so there are no capture files for it. `meterStepFactor` was 10 and `meterUnit` 3.
 
