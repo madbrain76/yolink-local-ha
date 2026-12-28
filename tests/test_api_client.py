@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 import aiohttp
 import pytest
@@ -129,7 +130,7 @@ def test_set_state_does_not_retry_transport_disconnect() -> None:
 @pytest.mark.parametrize("code", ["000000", "000201"])
 def test_every_hub_reply_shows_the_hub_time(code: str) -> None:
     """The client learns the hub's clock from replies, error replies included."""
-    now = datetime.now(UTC)
+    now, started = datetime.now(UTC), monotonic()
     clock = HubClock()
     reply = {"code": code, "data": {}, "time": int(now.timestamp() * 1000) + 90_000}
     client = YoLinkClient(
@@ -137,32 +138,48 @@ def test_every_hub_reply_shows_the_hub_time(code: str) -> None:
     )
     device = make_device(device_id=make_device_id("outlet"), device_type="Outlet")
 
-    assert clock.time_at(now) is None
+    assert clock.latest_time_at(started) is None
     try:
         asyncio.run(client.set_state(device, {"state": "closed"}))
     except ApiError:
         assert code == "000201"
 
-    ahead = clock.time_at(now) - now
-    assert timedelta(seconds=85) < ahead <= timedelta(seconds=90)
+    ahead = clock.latest_time_at(started) - now
+    assert timedelta(seconds=89.9) < ahead < timedelta(seconds=95)
 
 
-def test_hub_clock_keeps_the_closest_reading_until_a_reply_contradicts_it() -> None:
-    """A slow reply agrees with what a quick one showed; a changed clock doesn't."""
-    start = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+def test_hub_clock_gives_the_latest_time_the_replies_allow() -> None:
+    """The hub stamps a reply anywhere between its request and its arrival.
 
-    def at(seconds: float) -> datetime:
-        return start + timedelta(seconds=seconds)
+    Only what it stamped after the latest time it can have shown is sure to be
+    from after a moment. Quick replies narrow that down, a slow one doesn't
+    widen it, time does, and a changed clock starts over.
+    """
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+
+    def seconds_past_noon(local_time: float) -> float:
+        return (clock.latest_time_at(local_time) - noon).total_seconds()
 
     clock = HubClock()
-    clock.note_reply(None, at(0), at(0))  # A reply without a time shows nothing.
-    assert clock.time_at(start) is None
-    clock.note_reply(at(60.01), at(0), at(0.02))  # The hub is 60 s ahead.
-    assert clock.time_at(start) == at(59.99)
-    clock.note_reply(at(64), at(1), at(6))  # Handled 2 s late by Home Assistant.
-    assert clock.time_at(start) == at(59.99)
-    clock.note_reply(at(10), at(10), at(10))  # The hub's clock was corrected.
-    assert clock.time_at(start) == start
+    clock.note_reply(None, 0, 0)  # A reply without a time shows nothing.
+    assert clock.latest_time_at(0) is None
+
+    # Stamped 60 s past noon at any point of the 200 ms the request took.
+    clock.note_reply(noon + timedelta(seconds=60), 0, 0.2)
+    assert seconds_past_noon(0) == pytest.approx(60, abs=0.002)
+    # A quicker one narrows it: the first was stamped 0.13 s or more into it.
+    clock.note_reply(noon + timedelta(seconds=60.87), 1, 1.02)
+    assert seconds_past_noon(1) == pytest.approx(60.87, abs=0.003)
+    # One that took 5 s agrees with that and adds nothing.
+    clock.note_reply(noon + timedelta(seconds=66.8), 2, 7)
+    assert seconds_past_noon(7) == pytest.approx(66.87, abs=0.01)
+    # The clocks may have drifted by a millisecond for every second since.
+    assert seconds_past_noon(307) == pytest.approx(366.87 + 0.3, abs=0.01)
+    assert clock.changes == 0
+    # The hub's clock was set back: only the new reply says anything.
+    clock.note_reply(noon + timedelta(seconds=10), 310, 310.01)
+    assert seconds_past_noon(310) == pytest.approx(10, abs=0.002)
+    assert clock.changes == 1
 
 
 def test_read_request_fails_over_to_secondary_host() -> None:

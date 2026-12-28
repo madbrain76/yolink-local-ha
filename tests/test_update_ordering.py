@@ -1,0 +1,1125 @@
+"""Late results: what was sent, or reported, first never undoes what came after it.
+
+Requests, their replies and MQTT updates can overtake each other. These tests
+cover what may confirm a command, which result decides whether a device is
+online, settings writes to a device that is replaced meanwhile, and MQTT updates
+that arrive out of order. The command tests run the real HTTP client against a
+simulated hub, because getting a token and connecting take time too. Timing is
+simulated throughout; captured payloads are named where they are used.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
+
+import aiohttp
+import pytest
+from homeassistant.exceptions import HomeAssistantError
+from lock_v2_helpers import LOCK_V2_GET_STATE, lock_v2_capture
+from yolink_test_helpers import (
+    make_coordinator,
+    make_device,
+    make_device_id,
+    make_hub_clock,
+    refresh_states,
+)
+
+from custom_components.yolocal.api.client import ApiError, HubClock, YoLinkClient
+from custom_components.yolocal.api.device import Device
+from custom_components.yolocal.api.mqtt import DeviceEvent
+from custom_components.yolocal.entity import YoLocalEntity
+
+# The retry delays are patched out; the simulated hub takes real time.
+_wait = asyncio.sleep
+CAPTURES = Path(__file__).parents[1] / "captures/devices"
+LOCK = {"state": {"lock": "locked"}}
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_delay(monkeypatch) -> None:
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("custom_components.yolocal.coordinator.asyncio.sleep", no_sleep)
+
+
+def _capture(path: str) -> dict:
+    return json.loads((CAPTURES / path).read_text())
+
+
+def _ms(when: datetime) -> int:
+    return int(when.timestamp() * 1000)
+
+
+def _deliver(coordinator, payload: dict, when: datetime | None = None) -> None:
+    """Deliver an MQTT payload, stamped by the hub at ``when`` if given."""
+    if when is not None:
+        payload = {**payload, "time": _ms(when), "msgid": str(_ms(when))}
+    coordinator._on_device_event(DeviceEvent.from_payload(payload))
+
+
+# --- Commands, sent by the real client to a simulated hub --------------------
+
+
+class _Hub:
+    """The hub's HTTP side: ``answer`` handles each request by its method.
+
+    It returns the reply's data, or raises: an ApiError becomes an error reply,
+    anything else a transport error. Every reply carries the hub's time from
+    when the request came in, and arrives ``reply_delay`` seconds later.
+    """
+
+    def __init__(self) -> None:
+        self.answer: Callable[[str, dict], Awaitable[dict]] | None = None
+        self.reply_delay = 0.0
+        self.writes: list[dict] = []
+        self.refresh: Callable[[], Awaitable[None]] | None = None
+
+    async def get_token(self) -> str:
+        """Run ``refresh`` once, as a token request that takes a while."""
+        refresh, self.refresh = self.refresh, None
+        if refresh is not None:
+            await refresh()
+        return "token"
+
+    def post(self, _url: str, *, json: dict, **_kwargs: object) -> _HubReply:
+        return _HubReply(self, json)
+
+
+class _HubReply:
+    def __init__(self, hub: _Hub, request: dict) -> None:
+        self._hub, self._request = hub, request
+        self.status = 200
+
+    async def __aenter__(self) -> _HubReply:
+        method, params = self._request["method"], self._request.get("params")
+        self._body = {"code": "000000", "time": _ms(datetime.now(UTC)), "method": method}
+        if method.endswith(".setState"):
+            self._hub.writes.append(params)
+        try:
+            self._body["data"] = await self._hub.answer(method, params)
+        except ApiError as err:
+            self._body.update(code=err.code, desc=err.desc)
+        await _wait(self._hub.reply_delay)
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def json(self) -> dict:
+        return self._body
+
+
+def _with_hub(device: Device, state: dict) -> tuple:
+    """A coordinator with one device, talking to a simulated hub."""
+    hub = _Hub()
+    coordinator = make_coordinator()
+    coordinator._hub_clock = HubClock()
+    coordinator._client = YoLinkClient("127.0.0.1", hub, hub, clock=coordinator._hub_clock)
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {"online": True, "state": state}
+    return coordinator, hub
+
+
+def _lock() -> Device:
+    return make_device(device_id="LockV2-1", device_type="LockV2", model="YS7616-UC")
+
+
+def _outlet() -> Device:
+    return make_device(
+        device_id=make_device_id("outlet"), device_type="Outlet", model="YS6614-UC"
+    )
+
+
+def _switched(outlet: Device, state: str) -> dict:
+    return {
+        "deviceId": outlet.device_id,
+        "event": "Outlet.StatusChange",
+        "data": {"state": state},
+    }
+
+
+def _unreachable(method: str) -> ApiError:
+    return ApiError("000201", "Cannot connect to the device", method)
+
+
+@pytest.mark.parametrize("reached_the_lock", [False, True])
+def test_a_report_confirms_a_command_only_if_it_must_have_been_made_after_it(
+    reached_the_lock: bool,
+) -> None:
+    """How far the hub's clock is off is only known to within a reply's delay.
+
+    Replays LockV2-1/mqtt_0038.json (locked) during a lock command that times
+    out, after a reply that took 200 ms. Stamped 100 ms before the command, it
+    is an old report that can look like a new one: the lock is still unlocked,
+    so the command is sent again. Stamped 300 ms after it, it confirms it, even
+    though the check read finds the lock busy.
+    """
+    report = lock_v2_capture("LockV2-1", "mqtt_0038.json")
+    coordinator, hub = _with_hub(_lock(), {"lock": "unlocked", "door": "closed"})
+    position = "unlocked"
+
+    async def answer(method: str, params: dict) -> dict:
+        nonlocal position
+        if method == "Home.getDeviceList":
+            return {"devices": []}
+        if method == "LockV2.getState":
+            if reached_the_lock:
+                raise ApiError("020104", "Device is busy, try again later.", method)
+            return {"online": True, "state": {"lock": position, "door": "closed"}}
+        if reached_the_lock or len(hub.writes) > 1:
+            position = "locked"
+        if len(hub.writes) == 1:
+            stamped = timedelta(milliseconds=300 if reached_the_lock else -100)
+            _deliver(coordinator, report, datetime.now(UTC) + stamped)
+            raise TimeoutError
+        return {}
+
+    async def scenario() -> None:
+        hub.reply_delay = 0.2
+        await coordinator._client.get_devices()
+        hub.reply_delay = 0
+        await coordinator.async_send_command("LockV2-1", LOCK)
+
+    hub.answer = answer
+    asyncio.run(scenario())
+
+    assert position == "locked"
+    assert hub.writes == [LOCK] * (1 if reached_the_lock else 2)
+
+
+@pytest.mark.parametrize("failure", ["the write", "the token request", "the connection"])
+def test_a_report_from_before_the_command_goes_out_does_not_confirm_it(
+    failure: str,
+) -> None:
+    """A command counts as sent when its request goes out, not when it is given.
+
+    The lock reports "locked" while the client is still getting a token or a
+    connection for the command. It is unlocked again by the time the command,
+    or what comes before it, times out, so the command must be sent again.
+    """
+    report = lock_v2_capture("LockV2-1", "mqtt_0038.json")
+    coordinator, hub = _with_hub(_lock(), {"lock": "unlocked", "door": "closed"})
+    position = "unlocked"
+
+    async def lock_reports() -> None:
+        await _wait(0.03)
+        _deliver(coordinator, report, datetime.now(UTC))
+        await _wait(0.03)
+
+    async def refresh_token() -> None:
+        await lock_reports()
+        if failure == "the token request":
+            raise TimeoutError
+
+    async def answer(method: str, params: dict) -> dict:
+        nonlocal position
+        if method == "Home.getDeviceList":
+            return {"devices": []}
+        if method == "LockV2.getState":
+            return {"online": True, "state": {"lock": position, "door": "closed"}}
+        if failure == "the write" and len(hub.writes) == 1:
+            raise TimeoutError
+        if failure == "the connection" and len(hub.writes) == 1:
+            await lock_reports()
+            raise aiohttp.ClientConnectorError
+        position = "locked"
+        return {}
+
+    async def scenario() -> None:
+        await coordinator._client.get_devices()
+        if failure != "the connection":
+            hub.refresh = refresh_token
+        await coordinator.async_send_command("LockV2-1", LOCK)
+
+    hub.answer = answer
+    asyncio.run(scenario())
+
+    assert position == "locked"
+
+
+@pytest.mark.parametrize("attempt", ["retry after 000201", "resend after a timeout"])
+def test_a_command_is_not_sent_again_to_a_device_removed_while_getting_a_token(
+    attempt: str,
+) -> None:
+    """The device is checked when the request goes out, not only before the token."""
+    outlet = _outlet()
+    coordinator, hub = _with_hub(outlet, {"state": "open"})
+
+    async def remove_outlet() -> None:
+        await coordinator._async_refresh_devices()
+
+    async def answer(method: str, params: dict) -> dict:
+        if method == "Home.getDeviceList":
+            return {"devices": []}
+        if attempt == "retry after 000201":
+            hub.refresh = remove_outlet
+            raise _unreachable(method)
+        if method == "Outlet.getState":
+            hub.refresh = remove_outlet
+            return {"state": "open"}
+        raise TimeoutError
+
+    hub.answer = answer
+    with pytest.raises((ApiError, TimeoutError)):
+        asyncio.run(coordinator.async_send_command(outlet.device_id, {"state": "close"}))
+
+    assert outlet.device_id not in coordinator.devices
+    assert hub.writes == [{"state": "close"}]
+
+
+def test_a_command_overtaken_while_getting_a_token_is_not_sent() -> None:
+    """Sent after the newer command, the older one would undo it."""
+    outlet = _outlet()
+    coordinator, hub = _with_hub(outlet, {"state": "open"})
+
+    async def newer_command() -> None:
+        await coordinator.async_send_command(outlet.device_id, {"state": "open"})
+
+    async def answer(method: str, params: dict) -> dict:
+        return {"state": "open"} if method == "Outlet.getState" else {}
+
+    hub.answer, hub.refresh = answer, newer_command
+    with pytest.raises(HomeAssistantError, match="a newer one replaced it"):
+        asyncio.run(coordinator.async_send_command(outlet.device_id, {"state": "close"}))
+
+    assert hub.writes == [{"state": "open"}]
+
+
+def test_a_resend_that_cannot_connect_keeps_what_confirmed_the_command() -> None:
+    """The outlet reports the change while the resend is still connecting.
+
+    That can't be the resend's doing, but the first request may have reached it.
+    """
+    outlet = _outlet()
+    coordinator, hub = _with_hub(outlet, {"state": "open"})
+
+    async def answer(method: str, params: dict) -> dict:
+        if method == "Home.getDeviceList":
+            return {"devices": []}
+        if method == "Outlet.getState":
+            raise ApiError("020104", "Device is busy, try again later.", method)
+        if len(hub.writes) == 1:
+            raise TimeoutError
+        await _wait(0.03)
+        _deliver(coordinator, _switched(outlet, "closed"), datetime.now(UTC))
+        raise aiohttp.ConnectionTimeoutError
+
+    async def scenario() -> None:
+        await coordinator._client.get_devices()
+        await coordinator.async_send_command(outlet.device_id, {"state": "close"})
+
+    hub.answer = answer
+    asyncio.run(scenario())
+
+    assert len(hub.writes) == 2
+
+
+@pytest.mark.parametrize("ending", ["removed", "stopping"])
+@pytest.mark.parametrize("command", ["toggle", "setState"])
+def test_a_first_attempt_is_not_sent_once_the_device_is_gone(command: str, ending: str) -> None:
+    """Removed, or YoLink stops, while the client is getting a token for it."""
+    door = make_device(
+        device_id=make_device_id("garage"), device_type="GarageDoor", model="YS4906-UC"
+    )
+    coordinator, hub = _with_hub(door, {})
+    sent: list[str] = []
+
+    async def end() -> None:
+        if ending == "stopping":
+            coordinator._shutdown = True
+        else:
+            await coordinator._async_refresh_devices()
+
+    async def answer(method: str, params: dict) -> dict:
+        if method != "Home.getDeviceList":
+            sent.append(method)
+        return {"devices": []}
+
+    async def scenario() -> None:
+        if command == "toggle":
+            await coordinator.async_toggle(door.device_id)
+        else:
+            await coordinator.async_send_command(door.device_id, {"state": "open"})
+
+    hub.answer, hub.refresh = answer, end
+    message = "was removed before" if ending == "removed" else "YoLink was stopped before"
+    with pytest.raises(HomeAssistantError, match=message):
+        asyncio.run(scenario())
+
+    assert sent == []
+
+
+def test_a_command_confirmed_while_getting_a_token_is_not_sent_again() -> None:
+    """The outlet's own report arrives while the resend waits for a token."""
+    outlet = _outlet()
+    coordinator, hub = _with_hub(outlet, {"state": "open"})
+
+    async def outlet_reports() -> None:
+        _deliver(coordinator, _switched(outlet, "closed"), datetime.now(UTC))
+
+    async def answer(method: str, params: dict) -> dict:
+        if method == "Home.getDeviceList":
+            return {"devices": []}
+        if method == "Outlet.getState":
+            await _wait(0.03)
+            hub.refresh = outlet_reports
+            raise ApiError("020104", "Device is busy, try again later.", method)
+        raise TimeoutError
+
+    async def scenario() -> None:
+        await coordinator._client.get_devices()
+        await coordinator.async_send_command(outlet.device_id, {"state": "close"})
+
+    hub.answer = answer
+    asyncio.run(scenario())
+
+    assert hub.writes == [{"state": "close"}]
+
+
+# --- Availability: the newest result decides ---------------------------------
+
+
+def _siren() -> Device:
+    return make_device(device_id=make_device_id("siren"), device_type="Siren", model="YS7103-UC")
+
+
+REPORTED_AT = "2026-12-28T12:00:00.000Z"
+SIREN_ON = {"online": True, "reportAt": REPORTED_AT, "state": {"state": "alert"}}
+
+
+@pytest.mark.parametrize(
+    ("device", "command", "readback", "late"),
+    [
+        (_siren(), {"state": {"alarm": True}}, SIREN_ON, "failure"),
+        (_siren(), {"state": {"alarm": True}}, SIREN_ON, "failure of its last attempt"),
+        (_siren(), {"state": {"alarm": True}}, None, "failure"),
+        (_siren(), {"state": {"alarm": True}}, SIREN_ON, {**SIREN_ON, "online": False}),
+        (_lock(), LOCK, LOCK_V2_GET_STATE, {**LOCK_V2_GET_STATE, "online": False}),
+    ],
+    ids=[
+        "siren poll fails",
+        "siren poll fails last",
+        "siren poll fails, no readback",
+        "siren reply offline",
+        "lock reply offline",
+    ],
+)
+def test_an_older_poll_does_not_take_a_device_offline_after_a_command(
+    device: Device, command: dict, readback: dict | None, late: str | dict
+) -> None:
+    """A poll sent before a command says less than the command and its readback.
+
+    A failed poll takes three requests. Those sent after the readback failed
+    too, but not three in a row, so the next poll decides.
+    """
+    coordinator = make_coordinator()
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {"online": True, "state": {}}
+
+    async def scenario() -> None:
+        poll_waits, release = asyncio.Event(), asyncio.Event()
+        early_failures = 2 if late == "failure of its last attempt" else 0
+        commanded = False
+
+        async def set_state(_device: Device, _params: dict) -> dict:
+            nonlocal commanded
+            commanded = True
+            return {}
+
+        async def get_state(_device: Device) -> dict:
+            nonlocal early_failures
+            if commanded and not release.is_set():
+                if readback is None:
+                    raise ApiError("020104", "Device is busy, try again later.", "getState")
+                return readback
+            if early_failures:
+                early_failures -= 1
+                raise _unreachable("getState")
+            poll_waits.set()
+            await release.wait()
+            if isinstance(late, dict):
+                return late
+            raise _unreachable("getState")
+
+        coordinator._client = SimpleNamespace(
+            get_state=get_state, set_state=set_state, host="127.0.0.1"
+        )
+        poll = asyncio.create_task(coordinator._async_update_data())
+        await poll_waits.wait()
+        await coordinator.async_send_command(device.device_id, command)
+        assert YoLocalEntity(coordinator, device).available
+        release.set()
+        await poll
+
+    asyncio.run(scenario())
+
+    assert YoLocalEntity(coordinator, device).available
+
+
+@pytest.mark.parametrize(
+    ("device", "command", "reply"),
+    [(_siren(), {"state": {"alarm": True}}, SIREN_ON), (_lock(), LOCK, LOCK_V2_GET_STATE)],
+    ids=["siren", "lock"],
+)
+def test_an_older_reply_does_not_bring_a_device_back_after_a_failed_command(
+    device: Device, command: dict, reply: dict
+) -> None:
+    """The same order the other way round; the reply's values still apply."""
+    coordinator = make_coordinator()
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {"online": True, "state": {}}
+
+    async def scenario() -> None:
+        poll_waits, release = asyncio.Event(), asyncio.Event()
+
+        async def set_state(_device: Device, _params: dict) -> dict:
+            raise _unreachable("setState")
+
+        async def get_state(_device: Device) -> dict:
+            poll_waits.set()
+            await release.wait()
+            return reply
+
+        coordinator._client = SimpleNamespace(
+            get_state=get_state, set_state=set_state, host="127.0.0.1"
+        )
+        poll = asyncio.create_task(coordinator._async_update_data())
+        await poll_waits.wait()
+        with pytest.raises(ApiError):
+            await coordinator.async_send_command(device.device_id, command)
+        release.set()
+        await poll
+
+    asyncio.run(scenario())
+
+    assert not YoLocalEntity(coordinator, device).available
+    assert reply["state"].items() <= coordinator.get_state(device.device_id)["state"].items()
+
+
+def test_a_successful_command_brings_a_device_back_that_an_older_poll_took_offline() -> None:
+    """The poll fails while the command is under way, and the readback fails too."""
+    coordinator = make_coordinator()
+    siren = _siren()
+    coordinator._devices[siren.device_id] = siren
+    coordinator._states[siren.device_id] = {"online": True, "state": {}}
+
+    async def scenario() -> None:
+        poll_waits, release = asyncio.Event(), asyncio.Event()
+
+        async def set_state(_device: Device, _params: dict) -> dict:
+            release.set()
+            await poll
+            assert not YoLocalEntity(coordinator, siren).available
+            return {}
+
+        async def get_state(_device: Device) -> dict:
+            if release.is_set() and poll.done():
+                raise ApiError("020104", "Device is busy, try again later.", "getState")
+            poll_waits.set()
+            await release.wait()
+            raise _unreachable("getState")
+
+        coordinator._client = SimpleNamespace(
+            get_state=get_state, set_state=set_state, host="127.0.0.1"
+        )
+        poll = asyncio.create_task(coordinator._async_update_data())
+        await poll_waits.wait()
+        await coordinator.async_send_command(siren.device_id, {"state": {"alarm": True}})
+
+    asyncio.run(scenario())
+
+    assert YoLocalEntity(coordinator, siren).available
+
+
+@pytest.mark.parametrize("poll_fails", ["before the command", "after the command"])
+def test_an_outlet_that_obeyed_a_command_does_not_go_offline_for_its_silence(
+    poll_fails: str,
+) -> None:
+    """Its last report is too old, and a poll sent before the command fails.
+
+    The report of the change is lost and the readback fails, so the command's
+    success is the only news. The next refresh must not go by the old silence.
+    """
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    long_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    coordinator._contacts[outlet.device_id] = {"at": long_ago, "source": "mqtt_event"}
+    coordinator._states[outlet.device_id] = {"online": True, "state": {"state": "open"}}
+
+    async def scenario() -> None:
+        poll_waits, release = asyncio.Event(), asyncio.Event()
+
+        async def set_state(_device: Device, _params: dict) -> dict:
+            release.set()
+            return {}
+
+        async def get_state(_device: Device) -> dict:
+            poll_waits.set()
+            await release.wait()
+            raise _unreachable("getState")
+
+        coordinator._client = SimpleNamespace(
+            get_state=get_state, set_state=set_state, host="127.0.0.1"
+        )
+        poll = asyncio.create_task(refresh_states(coordinator))
+        await poll_waits.wait()
+        if poll_fails == "before the command":
+            release.set()
+            await poll
+            assert not YoLocalEntity(coordinator, outlet).available
+        await coordinator.async_send_command(outlet.device_id, {"state": "close"})
+        await poll
+        coordinator._enforce_live_read_deadlines()
+
+    asyncio.run(scenario())
+
+    assert YoLocalEntity(coordinator, outlet).available
+
+
+def test_an_older_reply_does_not_bring_a_device_back_after_a_failed_poll() -> None:
+    """A command's readback waits while a poll sent after it fails."""
+    coordinator = make_coordinator()
+    siren = _siren()
+    coordinator._devices[siren.device_id] = siren
+    coordinator._states[siren.device_id] = {"online": True, "state": {}}
+
+    async def scenario() -> None:
+        readback_waits, release = asyncio.Event(), asyncio.Event()
+
+        async def set_state(_device: Device, _params: dict) -> dict:
+            return {}
+
+        async def get_state(_device: Device) -> dict:
+            if readback_waits.is_set():
+                raise _unreachable("getState")
+            readback_waits.set()
+            await release.wait()
+            return SIREN_ON
+
+        coordinator._client = SimpleNamespace(
+            get_state=get_state, set_state=set_state, host="127.0.0.1"
+        )
+        command = asyncio.create_task(
+            coordinator.async_send_command(siren.device_id, {"state": {"alarm": True}})
+        )
+        await readback_waits.wait()
+        await coordinator._async_update_data()
+        assert not YoLocalEntity(coordinator, siren).available
+        release.set()
+        await command
+
+    asyncio.run(scenario())
+
+    assert not YoLocalEntity(coordinator, siren).available
+    assert coordinator.get_state(siren.device_id)["state"] == SIREN_ON["state"]
+
+
+@pytest.mark.parametrize("write", ["toggle", "setAttributes", "userManagement"])
+def test_a_failed_poll_does_not_undo_that_a_device_answered_another_write(write: str) -> None:
+    """Every write that a device answers shows it online, as a command does.
+
+    The lock was last heard from too long ago to excuse the failed poll.
+    """
+    coordinator = make_coordinator()
+    device = _lock()
+    if write == "toggle":
+        device = make_device(device_type="GarageDoor", model="YS4906-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {"online": True, "state": {}}
+
+    async def scenario() -> None:
+        poll_waits, release = asyncio.Event(), asyncio.Event()
+        written = False
+
+        async def call_method(_device: Device, _method: str, _params: object = None) -> dict:
+            nonlocal written
+            written = True
+            return {}
+
+        async def get_state(_device: Device) -> dict:
+            if written and not release.is_set():
+                return {**LOCK_V2_GET_STATE, "attributes": {"autoLock": 30}}
+            poll_waits.set()
+            await release.wait()
+            raise _unreachable("getState")
+
+        coordinator._client = SimpleNamespace(
+            get_state=get_state, call_method=call_method, host="127.0.0.1"
+        )
+        poll = asyncio.create_task(coordinator._async_update_data())
+        await poll_waits.wait()
+        if write == "toggle":
+            await coordinator.async_toggle(device.device_id)
+        elif write == "setAttributes":
+            await coordinator.async_set_attributes(device.device_id, {"autoLock": 30})
+        else:
+            await coordinator.async_user_management(device.device_id, {"command": "getUsers"})
+        release.set()
+        await poll
+
+    asyncio.run(scenario())
+
+    assert YoLocalEntity(coordinator, device).available
+
+
+def _siren_echo(data: dict) -> dict:
+    return {"deviceId": _siren().device_id, "event": "Siren.getState", "data": data}
+
+
+@pytest.mark.parametrize("succeeds", [True, False], ids=["success", "failure"])
+def test_the_mqtt_copy_of_an_older_reply_does_not_undo_a_command(succeeds: bool) -> None:
+    """The hub publishes its replies to getState too, and that copy can't be ordered.
+
+    A poll goes out, then a command succeeds or fails. The copy of the poll's
+    reply says the opposite, and so does the reply itself, right after it.
+    """
+    coordinator = make_coordinator()
+    siren = _siren()
+    coordinator._devices[siren.device_id] = siren
+    coordinator._states[siren.device_id] = {"online": True, "state": {}}
+    reply = {"state": {"state": "normal"}, **({"online": False} if succeeds else {})}
+
+    async def scenario() -> None:
+        poll_waits, release = asyncio.Event(), asyncio.Event()
+
+        async def set_state(_device: Device, _params: dict) -> dict:
+            if succeeds:
+                return {}
+            raise _unreachable("setState")
+
+        async def get_state(_device: Device) -> dict:
+            if poll_waits.is_set() and not release.is_set():
+                return {"online": True, "state": {"state": "alert"}}
+            poll_waits.set()
+            await release.wait()
+            _deliver(coordinator, _siren_echo(reply), datetime.now(UTC))
+            assert YoLocalEntity(coordinator, siren).available is succeeds
+            return reply
+
+        coordinator._client = SimpleNamespace(
+            get_state=get_state, set_state=set_state, host="127.0.0.1"
+        )
+        poll = asyncio.create_task(coordinator._async_update_data())
+        await poll_waits.wait()
+        try:
+            await coordinator.async_send_command(siren.device_id, {"state": {"alarm": True}})
+        except ApiError:
+            assert not succeeds
+        release.set()
+        await poll
+
+    asyncio.run(scenario())
+
+    assert YoLocalEntity(coordinator, siren).available is succeeds
+
+
+def test_a_copy_of_a_reply_still_shows_that_a_device_is_back() -> None:
+    """With no older read under way, it is as new as it looks."""
+    coordinator = make_coordinator()
+    siren = _siren()
+    coordinator._devices[siren.device_id] = siren
+    answers = True
+
+    async def get_state(_device: Device) -> dict:
+        if answers:
+            return {"state": {"state": "normal"}}
+        raise _unreachable("getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    asyncio.run(refresh_states(coordinator))
+    answers = False
+    asyncio.run(refresh_states(coordinator))
+    assert not YoLocalEntity(coordinator, siren).available
+
+    _deliver(coordinator, _siren_echo({"state": {"state": "normal"}}), datetime.now(UTC))
+    assert YoLocalEntity(coordinator, siren).available
+
+
+@pytest.mark.parametrize("attempt", [1, 3])
+def test_a_failed_command_does_not_take_an_outlet_offline_that_reports_meanwhile(
+    attempt: int,
+) -> None:
+    """The command fails, but the outlet was heard since its first attempt."""
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+    coordinator._states[outlet.device_id] = {"online": True, "state": {"state": "open"}}
+    attempts = 0
+
+    async def set_state(_device: Device, _params: dict) -> dict:
+        nonlocal attempts
+        attempts += 1
+        if attempts == attempt:
+            _deliver(coordinator, _switched(outlet, "open"), datetime.now(UTC))
+        raise _unreachable("Outlet.setState")
+
+    coordinator._client = SimpleNamespace(set_state=set_state, host="127.0.0.1")
+    with pytest.raises(ApiError):
+        asyncio.run(coordinator.async_send_command(outlet.device_id, {"state": "close"}))
+
+    assert attempts == 3
+    assert YoLocalEntity(coordinator, outlet).available
+
+
+def test_a_failed_poll_does_not_take_a_sensor_offline_that_sends_records_meanwhile() -> None:
+    """A THSensor's recorded measurements show that it is there, like any report."""
+    coordinator = make_coordinator()
+    coordinator.hass.bus = SimpleNamespace(async_fire=lambda *_args: None)
+    sensor = make_device(device_type="THSensor", model="YS8003-UC")
+    coordinator._devices[sensor.device_id] = sensor
+    coordinator._states[sensor.device_id] = {"online": True, "state": {"temperature": 20.0}}
+
+    async def get_state(_device: Device) -> dict:
+        now = datetime.now(UTC)
+        record = {"time": now.isoformat(), "temperature": 21.5, "humidity": 40.0}
+        _deliver(
+            coordinator,
+            {
+                "deviceId": sensor.device_id,
+                "event": "THSensor.DataRecord",
+                "data": {"records": [record]},
+            },
+            now,
+        )
+        raise _unreachable("THSensor.getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    asyncio.run(refresh_states(coordinator))
+
+    assert coordinator.get_state(sensor.device_id)["state"]["temperature"] == 21.5
+    assert YoLocalEntity(coordinator, sensor).available
+
+
+# --- Settings of a lock that is replaced -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "replaced", ["during the write", "after the write", "during the readback"]
+)
+def test_a_settings_write_ends_when_its_lock_is_replaced(replaced: str) -> None:
+    """The lock leaves the hub and comes back while its new setting is confirmed.
+
+    Nothing more is sent for the old one, and its reply doesn't overwrite what
+    the hub says about the replacement.
+    """
+    coordinator = make_coordinator()
+    lock = _lock()
+    coordinator._devices[lock.device_id] = lock
+    coordinator._states[lock.device_id] = {"online": True, "state": {}}
+    hub_devices = [lock]
+    calls: list[str] = []
+
+    def settings(auto_lock: int) -> dict:
+        return {**LOCK_V2_GET_STATE, "attributes": {"autoLock": auto_lock}}
+
+    async def replace_lock() -> None:
+        hub_devices.clear()
+        await coordinator._async_refresh_devices()
+        hub_devices.append(lock)
+        await coordinator._async_refresh_devices()
+
+    async def get_devices() -> list[Device]:
+        return list(hub_devices)
+
+    async def call_method(_device: Device, method: str, _params: dict) -> dict:
+        calls.append(method)
+        if replaced == "during the write":
+            await replace_lock()
+            raise _unreachable(method)
+        if replaced == "after the write":
+            await replace_lock()
+            calls.clear()
+        return {}
+
+    async def get_state(_device: Device) -> dict:
+        calls.append("getState")
+        if calls.count("getState") == 1 and replaced == "during the readback":
+            await replace_lock()
+            return settings(30)
+        return settings(10)
+
+    coordinator._client = SimpleNamespace(
+        get_devices=get_devices, get_state=get_state, call_method=call_method, host="127.0.0.1"
+    )
+    error, message = HomeAssistantError, "was removed before the change was confirmed"
+    if replaced == "during the write":
+        error, message = ApiError, "000201"
+    with pytest.raises(error, match=message):
+        asyncio.run(coordinator.async_set_attributes(lock.device_id, {"autoLock": 30}))
+
+    if replaced == "after the write":
+        assert calls == []
+    else:
+        assert calls.count("setAttributes") == 1
+    state = coordinator.get_state(lock.device_id)["state"]
+    assert state["attributes"] == {"autoLock": 10}
+
+
+@pytest.mark.parametrize("hub_ahead", [60, -60])
+def test_a_confirmed_setting_is_ordered_against_reports_on_the_hub_clock(
+    hub_ahead: int,
+) -> None:
+    """The hub's clock is a minute off; what it stamped before or after decides."""
+    coordinator = make_coordinator()
+    coordinator._hub_clock = make_hub_clock(ahead=hub_ahead)
+    lock = _lock()
+    coordinator._devices[lock.device_id] = lock
+    coordinator._states[lock.device_id] = {"online": True, "state": {}}
+
+    async def call_method(_device: Device, _method: str, _params: dict) -> dict:
+        return {}
+
+    async def get_state(_device: Device) -> dict:
+        return {**LOCK_V2_GET_STATE, "attributes": {"autoLock": 30}}
+
+    coordinator._client = SimpleNamespace(
+        get_state=get_state, call_method=call_method, host="127.0.0.1"
+    )
+    asyncio.run(coordinator.async_set_attributes(lock.device_id, {"autoLock": 30}))
+    confirmed_at = datetime.now(UTC) + timedelta(seconds=hub_ahead)
+
+    def report(auto_lock: int, seconds: int) -> int:
+        payload = {
+            "deviceId": lock.device_id,
+            "event": "LockV2.setAttributes",
+            "data": {"attributes": {"autoLock": auto_lock}},
+        }
+        _deliver(coordinator, payload, confirmed_at + timedelta(seconds=seconds))
+        return coordinator.get_state(lock.device_id)["state"]["attributes"]["autoLock"]
+
+    assert report(10, seconds=-5) == 30
+    assert report(60, seconds=5) == 60
+
+
+# --- MQTT updates that arrive out of order -----------------------------------
+
+
+def _meter(alias: str, model: str) -> tuple:
+    coordinator = make_coordinator()
+    meter = make_device(device_id=alias, device_type="WaterMeterController", model=model)
+    coordinator._devices[meter.device_id] = meter
+    return coordinator, meter
+
+
+def test_a_late_mqtt_update_does_not_undo_a_later_one() -> None:
+    """Replays WaterMeterController-1's two setting changes in reverse order.
+
+    mqtt_set_meter_attributes_2.json turned "close on leak" on 0.7 s after _1.
+    The older update changes no setting, but still brings what the newer one
+    didn't report. That in turn holds against an update that is older still.
+    """
+    first = _capture("WaterMeterController-1/mqtt_set_meter_attributes_1.json")["mqtt_payload"]
+    second = _capture("WaterMeterController-1/mqtt_set_meter_attributes_2.json")["mqtt_payload"]
+    now = datetime.now(UTC)
+    coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
+    first["data"].update(battery=3, lastReportedAt=_ms(now) - 700)
+    second["data"].update(lastReportedAt=_ms(now))
+    oldest = {**first, "data": {**first["data"], "battery": 4}}
+
+    _deliver(coordinator, second, now)
+    _deliver(coordinator, first, now - timedelta(milliseconds=second["time"] - first["time"]))
+    _deliver(coordinator, oldest, now - timedelta(seconds=2))
+
+    assert coordinator.get_state(meter.device_id)["lastReportedAt"] == _ms(now)
+    state = coordinator.get_state(meter.device_id)["state"]
+    assert state["attributes"] == second["data"]["attributes"]
+    assert state["attributes"]["autoCloseValve"]["leakDetection"] is True
+    assert state["battery"] == 3
+
+
+def test_updates_arriving_in_any_order_leave_the_last_one_sent() -> None:
+    """The one sent last arrives first, then the one sent first, then the other."""
+    payload = _capture("WaterMeterController-1/mqtt_set_meter_attributes_2.json")["mqtt_payload"]
+    coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
+    now = datetime.now(UTC)
+
+    for seconds, leak_detection in ((3, True), (1, True), (2, False)):
+        attributes = payload["data"]["attributes"]
+        close_on = {**attributes["autoCloseValve"], "leakDetection": leak_detection}
+        data = {**payload["data"], "attributes": {**attributes, "autoCloseValve": close_on}}
+        _deliver(coordinator, {**payload, "data": data}, now + timedelta(seconds=seconds - 3))
+
+    state = coordinator.get_state(meter.device_id)["state"]
+    assert state["attributes"]["autoCloseValve"]["leakDetection"] is True
+
+
+def test_a_late_mqtt_update_does_not_hold_back_a_newer_reply() -> None:
+    """An update can say when the device reported; that still counts if it is late.
+
+    The reply to a poll holds a newer report than both updates that arrive while
+    the poll waits, the second of them late.
+    """
+    now = datetime.now(UTC)
+    coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
+
+    def report(data: dict, seconds: int) -> None:
+        payload = {"deviceId": meter.device_id, "event": "WaterMeterController.StatusChange"}
+        _deliver(coordinator, {**payload, "data": data}, now + timedelta(seconds=seconds))
+
+    async def get_state(_device: Device) -> dict:
+        report({"battery": 4}, seconds=-2)
+        reported_at = (now - timedelta(seconds=3)).isoformat()
+        report({"battery": 3, "valve": "open", "reportAt": reported_at}, seconds=-3)
+        return {"online": True, "reportAt": now.isoformat(), "state": {"valve": "close"}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    asyncio.run(refresh_states(coordinator))
+
+    assert coordinator.get_state(meter.device_id)["state"] == {"battery": 4, "valve": "close"}
+
+
+def test_a_late_mqtt_update_says_nothing_new_about_availability() -> None:
+    """An "offline" that a later report has overtaken no longer holds."""
+    now = datetime.now(UTC)
+    coordinator = make_coordinator()
+    outlet = _outlet()
+    coordinator._devices[outlet.device_id] = outlet
+
+    _deliver(coordinator, _switched(outlet, "open"), now)
+    late = {**_switched(outlet, "closed"), "online": False}
+    _deliver(coordinator, late, now - timedelta(seconds=1))
+    assert YoLocalEntity(coordinator, outlet).available
+
+    _deliver(coordinator, late, now + timedelta(seconds=1))
+    assert not YoLocalEntity(coordinator, outlet).available
+
+
+def test_a_late_mqtt_update_does_not_show_that_a_device_is_there() -> None:
+    """It was sent before the report that is already known, so it proves less.
+
+    A siren doesn't answer a poll. An update from before its last report arrives
+    while the poll waits, and another one after the poll failed.
+    """
+    now = datetime.now(UTC)
+    coordinator = make_coordinator()
+    siren = _siren()
+    coordinator._devices[siren.device_id] = siren
+
+    def report(state: str, seconds: int) -> None:
+        payload = {
+            "deviceId": siren.device_id,
+            "event": "Siren.StatusChange",
+            "data": {"state": state},
+        }
+        _deliver(coordinator, payload, now + timedelta(seconds=seconds))
+
+    async def get_state(_device: Device) -> dict:
+        report("alert", seconds=-2)
+        raise _unreachable("Siren.getState")
+
+    report("normal", seconds=0)
+    assert YoLocalEntity(coordinator, siren).available
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    asyncio.run(refresh_states(coordinator))
+    assert not YoLocalEntity(coordinator, siren).available
+
+    report("alert", seconds=-1)
+    assert not YoLocalEntity(coordinator, siren).available
+    assert coordinator.get_state(siren.device_id)["state"] == {"state": "normal"}
+
+
+@pytest.mark.parametrize(("ahead", "noticed"), [(5, True), (3600, True), (30, False)])
+def test_updates_still_apply_after_the_hub_clock_was_set_back(
+    ahead: int, noticed: bool
+) -> None:
+    """A leak alert must not wait until the hub's clock passes its old time.
+
+    LeakSensor-1 reports dry (mqtt_0013.json) while the hub's clock is ahead.
+    The clock is corrected, and then the sensor reports a leak (mqtt_0012.json),
+    after a reply that showed the correction or before one could.
+    """
+    alert = _capture("LeakSensor-1/mqtt_0012.json")["mqtt_payload"]
+    dry = _capture("LeakSensor-1/mqtt_0013.json")["mqtt_payload"]
+    now = datetime.now(UTC)
+    coordinator = make_coordinator()
+    coordinator._hub_clock = make_hub_clock(ahead=ahead)
+    sensor = make_device(
+        device_id=alert["deviceId"], device_type="LeakSensor", model="YS7903-UC"
+    )
+    coordinator._devices[sensor.device_id] = sensor
+
+    _deliver(coordinator, dry, now + timedelta(seconds=ahead))
+    if noticed:
+        asked_at = monotonic()
+        coordinator._hub_clock.note_reply(datetime.now(UTC), asked_at, monotonic())
+    _deliver(coordinator, alert, now)
+
+    state = coordinator.get_state(sensor.device_id)
+    assert coordinator._state_command_value(state, "state") == "alert"
+
+
+def test_a_lock_is_still_heard_after_the_hub_clock_was_set_back() -> None:
+    """LockV2-1 is unlocked (mqtt_0037.json) after the hub's clock went back an hour."""
+    coordinator = make_coordinator()
+    coordinator._hub_clock = make_hub_clock(ahead=3600)
+    lock = _lock()
+    coordinator._devices[lock.device_id] = lock
+    now = datetime.now(UTC)
+
+    locked = {"deviceId": lock.device_id, "event": "LockV2.StatusChange"}
+    _deliver(
+        coordinator, {**locked, "data": {"state": {"lock": "locked"}}}, now + timedelta(hours=1)
+    )
+    asked_at = monotonic()
+    coordinator._hub_clock.note_reply(datetime.now(UTC), asked_at, monotonic())
+    _deliver(coordinator, {**locked, "data": {"state": {"lock": "unlocked"}}}, now)
+
+    assert coordinator.get_state(lock.device_id)["state"]["lock"] == "unlocked"
+
+
+def test_a_poll_still_applies_after_the_hub_clock_was_set_back() -> None:
+    """The reply's report is from after the setting change, whatever the clocks say."""
+    changed = _capture("WaterMeterController-1/mqtt_set_meter_attributes_1.json")["mqtt_payload"]
+    later = _capture("WaterMeterController-1/mqtt_set_meter_attributes_2.json")["mqtt_payload"]
+    coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
+    coordinator._hub_clock = make_hub_clock(ahead=3600)
+    now = datetime.now(UTC)
+
+    _deliver(coordinator, changed, now + timedelta(hours=1))
+    asked_at = monotonic()
+    coordinator._hub_clock.note_reply(datetime.now(UTC), asked_at, monotonic())
+
+    async def get_state(_device: Device) -> dict:
+        attributes = later["data"]["attributes"]
+        return {"online": True, "reportAt": now.isoformat(), "state": {"attributes": attributes}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    asyncio.run(refresh_states(coordinator))
+
+    attributes = coordinator.get_state(meter.device_id)["state"]["attributes"]
+    assert attributes["autoCloseValve"]["leakDetection"] is True
+
+
+def test_a_late_reply_does_not_restore_the_flow_after_the_stop_report() -> None:
+    """Replays the end of a faucet run on WaterMeterController-2 (YS5018-UC).
+
+    The meter answers a poll while water runs (http_after_mqtt_0006.json), but
+    its stop report (mqtt_0010.json) arrives before that reply does.
+    """
+    running = _capture("WaterMeterController-2/http_after_mqtt_0006.json")["response"]["data"]
+    stopped = _capture("WaterMeterController-2/mqtt_0010.json")["mqtt_payload"]
+    assert (running["state"]["flowRate"], stopped["data"]["state"]["flowRate"]) == (29, 0)
+    coordinator, meter = _meter("WaterMeterController-2", "YS5018-UC")
+
+    async def get_state(_device: Device) -> dict:
+        _deliver(coordinator, stopped, datetime.now(UTC))
+        return running
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    asyncio.run(refresh_states(coordinator))
+
+    state = coordinator.get_state(meter.device_id)["state"]
+    assert state["flowRate"] == 0
+    assert state["waterFlowing"] is False
+    assert state["meter"] == stopped["data"]["state"]["meter"]

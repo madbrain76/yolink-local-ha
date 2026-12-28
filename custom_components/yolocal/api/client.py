@@ -6,7 +6,8 @@ import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 import aiohttp
@@ -17,6 +18,12 @@ from .device import Device
 
 READ_REQUEST_RETRY_ATTEMPTS = 3
 TRANSPORT_RETRY_DELAY = 1.0
+# The hub cuts its times to whole milliseconds.
+HUB_TIME_RESOLUTION = 0.001
+# How much the hub's clock and Home Assistant's can drift apart, in seconds per
+# second: time synchronization adjusts a running clock by at most 500 ppm, and
+# there are two of them.
+CLOCK_DRIFT = 0.001
 
 _request_listener: ContextVar[Callable[[], None] | None] = ContextVar(
     "yolocal_request_listener", default=None
@@ -54,34 +61,56 @@ class HubClock:
     """The hub's clock, as its API replies show it.
 
     Device reports carry the hub's time, which can be ahead of or behind Home
-    Assistant's. The hub stamps every reply, errors included, as it answers, so
-    each one shows the difference to within the time the request took. A change
-    of either clock shows in the next reply.
+    Assistant's. The hub stamps every reply, errors included, somewhere between
+    the request going out and the reply coming in, so each one shows the
+    difference to within the time the request took. Replies that agree narrow
+    that range, and it widens again with the time since the last one, as clocks
+    drift. Local times are ``monotonic()`` seconds, so a correction of Home
+    Assistant's own clock changes nothing.
+
+    ``changes`` counts the replies that no drift explains: the hub's clock was
+    set. Hub times from before and after such a change can't be compared.
     """
 
     def __init__(self) -> None:
         """Start without knowing the hub's time."""
-        self._ahead: timedelta | None = None
+        self.changes = 0
+        # The least and the most the hub's clock can be ahead of monotonic(), in
+        # seconds, and the monotonic() time that was known at.
+        self._known: tuple[float, float, float] | None = None
+
+    def _ahead_at(self, local_time: float) -> tuple[float, float] | None:
+        """Return the least and the most the hub's clock was ahead at a local time."""
+        if self._known is None:
+            return None
+        least, most, known_at = self._known
+        drift = abs(local_time - known_at) * CLOCK_DRIFT
+        return least - drift, most + drift
 
     def note_reply(
-        self, hub_time: datetime | None, sent_at: datetime, received_at: datetime
+        self, hub_time: datetime | None, sent_at: float, received_at: float
     ) -> None:
-        """Learn from a reply; keep what is known if the reply agrees with it."""
+        """Learn from a reply to a request sent and answered at these local times."""
         if hub_time is None:
             return
-        least, most = hub_time - received_at, hub_time - sent_at
-        if self._ahead is None or not least <= self._ahead <= most:
-            self._ahead = least
+        stamp = hub_time.timestamp()
+        least, most = stamp - received_at, stamp + HUB_TIME_RESOLUTION - sent_at
+        if (known := self._ahead_at(received_at)) is not None:
+            if least <= known[1] and known[0] <= most:
+                least, most = max(least, known[0]), min(most, known[1])
+            else:
+                self.changes += 1
+        self._known = (least, most, received_at)
 
-    def time_at(self, local_time: datetime) -> datetime | None:
-        """Return the hub's time at a Home Assistant time, or None if unknown.
+    def latest_time_at(self, local_time: float) -> datetime | None:
+        """Return the latest the hub's clock can have shown at a local time.
 
-        In whole milliseconds, like the times the hub gives.
+        Only what the hub stamped from then on is sure to come after that local
+        time. None while no reply has shown the hub's time.
         """
-        if self._ahead is None:
+        if (ahead := self._ahead_at(local_time)) is None:
             return None
-        hub_time = local_time + self._ahead
-        return hub_time.replace(microsecond=hub_time.microsecond // 1000 * 1000)
+        return datetime.fromtimestamp(local_time + ahead[1], UTC)
 
 
 class YoLinkClient:
@@ -196,7 +225,7 @@ class YoLinkClient:
 
             if (listener := _request_listener.get()) is not None:
                 listener()
-            sent_at = datetime.now(UTC)
+            sent_at = monotonic()
             # Redirects can replay a non-idempotent device command.
             try:
                 async with self._session.post(
@@ -220,7 +249,7 @@ class YoLinkClient:
                 await asyncio.sleep(TRANSPORT_RETRY_DELAY)
                 continue
 
-            self._clock.note_reply(mqtt_packet_time(result), sent_at, datetime.now(UTC))
+            self._clock.note_reply(mqtt_packet_time(result), sent_at, monotonic())
             if result.get("code") != "000000":
                 raise ApiError(
                     code=str(result.get("code", "")),

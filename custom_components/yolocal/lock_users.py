@@ -466,6 +466,10 @@ class LockUserManagementMixin:
                     await asyncio.sleep(ADD_CHECK_DELAY)
                     continue
                 return None
+            except (HomeAssistantError, ValueError):
+                # The lock left the hub, or YoLink is stopping.
+                _LOGGER.debug("%s: %s %s not sent", self._device.name, phase, read["command"])
+                return None
             if not isinstance(result, dict) or result.get("command") != read["command"]:
                 _LOGGER.debug(
                     "%s: %s %s returned no matching command acknowledgment",

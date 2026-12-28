@@ -607,7 +607,7 @@ class ScriptedLockUsers(LockUserManagementMixin):
     """Lock user actions whose userManagement replies are scripted.
 
     The add answers add_error (or succeeds); each read pops the next entry of
-    reads: a dict is the reply, a str an error code.
+    reads: a dict is the reply, a str an error code, an exception is raised.
     """
 
     def __init__(self, add_error: str | None, reads: list) -> None:
@@ -624,6 +624,8 @@ class ScriptedLockUsers(LockUserManagementMixin):
             reply = self._reads.pop(0)
             if isinstance(reply, str):
                 raise ApiError(reply, "scripted", "LockV2.userManagement")
+            if isinstance(reply, Exception):
+                raise reply
             return reply
 
         self.coordinator = SimpleNamespace(async_user_management=async_user_management)
@@ -724,6 +726,18 @@ def test_unconfirmed_add_is_reported_when_the_code_is_missing(no_wait) -> None:
     with pytest.raises(HomeAssistantError, match="could not be confirmed") as err:
         asyncio.run(add_range(lock))
     assert "482913" not in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "gone",
+    [HomeAssistantError("the lock was removed before the command was sent"), ValueError()],
+    ids=["while the read is sent", "before the read"],
+)
+def test_unconfirmed_add_is_reported_when_the_lock_is_removed(no_wait, gone) -> None:
+    """The lock can have stored the code, whatever stops the reads that check it."""
+    lock = ScriptedLockUsers("000201", [codes()] + [gone] * 9)
+    with pytest.raises(HomeAssistantError, match="It may still be applied"):
+        asyncio.run(add_range(lock))
 
 
 def test_unconfirmed_add_without_a_prior_list_is_reported(no_wait, caplog) -> None:

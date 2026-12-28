@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from types import SimpleNamespace
 
-from custom_components.yolocal.api.client import HubClock
+from custom_components.yolocal.api.client import HubClock, _request_listener
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.coordinator import YoLocalCoordinator
@@ -43,9 +44,49 @@ def make_device(
 def make_hub_clock(*, ahead: float = 0) -> HubClock:
     """Create a hub clock that a reply showed to be ``ahead`` seconds ahead of HA's."""
     clock = HubClock()
-    now = datetime.now(UTC)
-    clock.note_reply(now + timedelta(seconds=ahead), now, now)
+    now = monotonic()
+    clock.note_reply(datetime.now(UTC) + timedelta(seconds=ahead), now, now)
     return clock
+
+
+class _AnnouncingClient:
+    """A stub client that announces its requests like the real one.
+
+    YoLinkClient calls the listener of ``notify_requests`` right before each
+    request goes out; the coordinator counts nothing as sent without that.
+    """
+
+    def __init__(self, stub: SimpleNamespace) -> None:
+        self.__dict__["_stub"] = stub
+
+    def __getattr__(self, name: str) -> object:
+        value = getattr(self._stub, name)
+        if name not in ("get_state", "set_state", "call_method"):
+            return value
+
+        async def announced(*args: object, **kwargs: object) -> object:
+            if (listener := _request_listener.get()) is not None:
+                listener()
+            return await value(*args, **kwargs)
+
+        return announced
+
+    def __setattr__(self, name: str, value: object) -> None:
+        setattr(self._stub, name, value)
+
+
+class _TestCoordinator(YoLocalCoordinator):
+    """A coordinator whose stub clients announce their requests."""
+
+    @property
+    def _client(self) -> object:
+        return self._client_in_use
+
+    @_client.setter
+    def _client(self, client: object) -> None:
+        if isinstance(client, SimpleNamespace):
+            client = _AnnouncingClient(client)
+        self._client_in_use = client
 
 
 def make_coordinator() -> YoLocalCoordinator:
@@ -68,7 +109,7 @@ def make_coordinator() -> YoLocalCoordinator:
     token_manager = SimpleNamespace(client_id="client")
     client = SimpleNamespace(host="127.0.0.1")
     session = SimpleNamespace()
-    return YoLocalCoordinator(
+    return _TestCoordinator(
         hass=hass,
         client=client,
         token_manager=token_manager,

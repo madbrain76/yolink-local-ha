@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+from collections.abc import Coroutine
+from contextvars import Context
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,14 +14,16 @@ from types import SimpleNamespace
 import pytest
 from yolink_test_helpers import (
     deliver_mqtt_report,
+    make_app_eui,
     make_coordinator,
     make_device,
     run_background_tasks,
 )
 
+import custom_components.yolocal.api.client as client_module
 import custom_components.yolocal.coordinator as coordinator_module
 import custom_components.yolocal.switch as switch_module
-from custom_components.yolocal.api.client import ApiError
+from custom_components.yolocal.api.client import ApiError, HubClock, YoLinkClient
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.switch import YoLocalSwitch
 
@@ -28,18 +32,51 @@ BUSY = ApiError("000201", "Cannot connect to the device", "Outlet.setState")
 REJECTED = ApiError("010203", "Method is not supported", "Outlet.setState")
 
 
+def _ms(when: datetime) -> int:
+    return int(when.timestamp() * 1000)
+
+
+class _HubReply:
+    """The hub's HTTP reply to one request, once ``body`` is ready."""
+
+    status = 200
+
+    def __init__(self, body: Coroutine[None, None, dict]) -> None:
+        self._body = body
+
+    async def __aenter__(self) -> _HubReply:
+        # The hub is another machine: what happens there isn't part of the request.
+        self._answer = await asyncio.create_task(self._body, context=Context())
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def json(self) -> dict:
+        return self._answer
+
+
 class Rig:
-    """An outlet switch on a coordinator with a scripted hub.
+    """An outlet switch, its coordinator and the real client, on a scripted hub.
 
     Each setState runs the next entry of ``script``: an exception to raise, or a
     function to call first, which may be async and may return an exception.
-    Without one, the hub accepts the command and passes on no answer.
+    Without one, the hub accepts the command and passes on no answer. The hub
+    takes a few milliseconds before and after each entry, so what the outlet
+    reports meanwhile is from after the request and from before the reply. It
+    stamps the reply when it is ready, as the real one does.
     """
 
-    def __init__(self, state: str = "closed") -> None:
+    def __init__(self, state: str = "closed", clock: HubClock | None = None) -> None:
+        """Start with an outlet in ``state``; earlier replies have shown the hub's time."""
         self.coordinator = make_coordinator()
+        if clock is not None:
+            self.coordinator._hub_clock = clock
         run_background_tasks(self.coordinator)
-        self.device = make_device(device_type="Outlet", display_type="Outlet")
+        self.device = make_device(device_type="Outlet", model="YS6614-UC")
         self.device_id = self.device.device_id
         self.hub_devices = [self.device]
         self.coordinator._devices[self.device_id] = self.device
@@ -56,31 +93,83 @@ class Rig:
 
         self.coordinator.async_set_updated_data = record
         self.calls: list[str] = []
+        self.arrived = asyncio.Event()
         self.script: list[object] = []
         self.msgids = itertools.count()
         self.read_state = state
-
-        async def get_devices():
-            return list(self.hub_devices)
-
-        async def get_state(_device):
-            self.calls.append("read")
-            return {"state": self.read_state, "power": 0}
-
-        async def set_state(_device, params):
-            self.calls.append(params["state"])
-            step = self.script.pop(0) if self.script else None
-            if callable(step):
-                step = step()
-            if asyncio.iscoroutine(step):
-                step = await step
-            if isinstance(step, Exception):
-                raise step
-            return step or {}
-
-        self.coordinator._client = SimpleNamespace(
-            get_devices=get_devices, set_state=set_state, get_state=get_state
+        self.coordinator._client = YoLinkClient(
+            "127.0.0.1", self, self, clock=self.coordinator._hub_clock
         )
+
+    async def get_token(self) -> str:
+        """Give the client a token, as its token manager."""
+        return "token"
+
+    def post(self, _url: str, *, json: dict, **_kwargs: object) -> _HubReply:
+        """Take a request, as the client's HTTP session."""
+        return _HubReply(self._reply(json))
+
+    async def _reply(self, request: dict) -> dict:
+        method = request["method"].partition(".")[2]
+        if method == "setState":
+            self.calls.append(request["params"]["state"])
+            answer = self.switch
+        elif method == "getState":
+            self.calls.append("read")
+            answer = self.read
+        else:
+            answer = self.list_devices
+        self.arrived.set()
+        body = {"code": "000000", "method": request["method"]}
+        await asyncio.sleep(0.003)
+        try:
+            data = await answer()
+        except ApiError as err:
+            body.update(code=err.code, desc=err.desc)
+        else:
+            if "code" in data:
+                return data  # A captured reply, with its own time.
+            body["data"] = data
+        await asyncio.sleep(0.003)
+        body["time"] = _ms(datetime.now(UTC))
+        return body
+
+    async def list_devices(self) -> dict:
+        """List the outlet, unless it was removed."""
+        return {
+            "devices": [
+                {
+                    "deviceId": device.device_id,
+                    "name": device.name,
+                    "token": device.token,
+                    "type": device.device_type,
+                    "appEui": make_app_eui("6614"),
+                }
+                for device in self.hub_devices
+            ]
+        }
+
+    async def read(self) -> dict:
+        """Answer a read with ``read_state``."""
+        return {"state": self.read_state, "power": 0}
+
+    async def switch(self) -> dict:
+        """Run the next entry of the script."""
+        step = self.script.pop(0) if self.script else None
+        if callable(step):
+            step = step()
+        if asyncio.iscoroutine(step):
+            step = await step
+        if isinstance(step, Exception):
+            raise step
+        return step or {}
+
+    async def sent(self, *calls: str) -> None:
+        """Wait until exactly these requests have reached the hub."""
+        while len(self.calls) < len(calls):
+            self.arrived.clear()
+            await self.arrived.wait()
+        assert self.calls == list(calls)
 
     @property
     def online(self) -> bool | None:
@@ -98,7 +187,7 @@ class Rig:
             deviceId=self.device_id,
             event=f"Outlet.{event}",
             msgid=f"report-{next(self.msgids)}",
-            time=int(made_at.timestamp() * 1000),
+            time=_ms(made_at),
         )
         payload["data"]["state"] = state
         self.coordinator._on_device_event(DeviceEvent.from_payload(payload))
@@ -216,7 +305,7 @@ def test_reply_does_not_overwrite_a_newer_report() -> None:
 
         rig.script = [slow_reply, off]
         first = asyncio.ensure_future(rig.entity.async_turn_on())
-        await asyncio.sleep(0)
+        await rig.sent("open")
         await rig.entity.async_turn_off()
         off_reported.set()
         await first
@@ -244,7 +333,7 @@ def test_replies_of_overlapping_commands_apply_in_the_order_sent() -> None:
 
         rig.script = [on, off]
         first = asyncio.ensure_future(rig.entity.async_turn_on())
-        await asyncio.sleep(0)
+        await rig.sent("open")
         await rig.entity.async_turn_off()
         assert rig.shown == [True, False]
 
@@ -286,12 +375,12 @@ def test_answer_wins_over_a_read_sent_before_the_command() -> None:
         rig = Rig()
         read_sent, release = asyncio.Event(), asyncio.Event()
 
-        async def slow_read(_device) -> dict:
+        async def slow_read() -> dict:
             read_sent.set()
             await release.wait()
             return {"state": "closed", "power": 0}
 
-        rig.coordinator._client.get_state = slow_read
+        rig.read = slow_read
         rig.script = [{"state": "open"}]
         await rig.coordinator._async_update_data()
         await read_sent.wait()
@@ -316,9 +405,11 @@ def test_captured_busy_exchange_is_one_successful_command(monkeypatch) -> None:
     off_event, off_reply, on_reply, on_event = steps
     clock = [datetime.fromisoformat(off_reply["sent_at"])]
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
+    for module in (client_module, coordinator_module):
+        monkeypatch.setattr(module, "monotonic", lambda: clock[0].timestamp())
 
     async def run() -> None:
-        rig = Rig("open")
+        rig = Rig("open", HubClock())
 
         def deliver(step: dict) -> None:
             clock[0] = datetime.fromisoformat(step["received_at"])
@@ -327,13 +418,13 @@ def test_captured_busy_exchange_is_one_successful_command(monkeypatch) -> None:
 
         def answer_off() -> dict:
             deliver(off_event)
-            assert off_reply["response"]["code"] == "000000"
-            return off_reply["response"]["data"]
+            clock[0] = datetime.fromisoformat(off_reply["answered_at"])
+            return off_reply["response"]
 
-        def fail_on() -> Exception:
+        def fail_on() -> dict:
             clock[0] = datetime.fromisoformat(on_reply["answered_at"])
-            asyncio.get_running_loop().call_soon(deliver, on_event)
-            return ApiError(on_reply["response"]["code"], on_reply["response"]["desc"])
+            asyncio.get_running_loop().call_later(0.005, deliver, on_event)
+            return on_reply["response"]
 
         rig.script = [answer_off, fail_on]
         await rig.entity.async_turn_off()
@@ -375,7 +466,7 @@ def test_quick_off_is_confirmed_by_the_change_the_outlet_reports(on_command: str
 
         rig.script = [on, rig.busy("open", "closed")]
         first = asyncio.ensure_future(rig.entity.async_turn_on())
-        await asyncio.sleep(0)
+        await rig.sent("open")
         await rig.entity.async_turn_off()
         off_done.set()
         await first
@@ -410,9 +501,9 @@ def test_third_quick_press_is_not_confirmed_by_the_first(
 
         rig.script = [slow, slow, rig.busy(*reports, event=event), {"state": "open"}]
         first = asyncio.ensure_future(rig.entity.async_turn_on())
-        await asyncio.sleep(0)
+        await rig.sent("open")
         second = asyncio.ensure_future(rig.entity.async_turn_off())
-        await asyncio.sleep(0)
+        await rig.sent("open", "closed")
         await rig.entity.async_turn_on()
         last_done.set()
         await asyncio.gather(first, second)
@@ -561,7 +652,7 @@ def test_overlapping_commands_are_read_after_the_one_that_ends_last() -> None:
 
         rig.script = [slow, {"state": "closed"}]
         first = asyncio.ensure_future(rig.entity.async_turn_on())
-        await asyncio.sleep(0)
+        await rig.sent("open")
         await rig.entity.async_turn_off()
         await first
         assert "read" not in rig.calls
@@ -602,6 +693,7 @@ def test_no_read_once_the_outlet_was_removed(removed: str, comes_back: bool) -> 
             if comes_back:
                 rig.hub_devices.append(rig.device)
                 await rig.coordinator._async_refresh_devices()
+                await rig.sent(*rig.calls[:1], "read")
                 rig.calls.remove("read")  # The first read of the new device.
 
         async def removed_meanwhile() -> dict:
