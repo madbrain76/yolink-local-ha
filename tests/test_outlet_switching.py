@@ -329,16 +329,17 @@ def test_rejected_command_is_never_shown() -> None:
 def test_state_is_read_when_the_outlet_reports_nothing(
     actual: str, data: dict | None
 ) -> None:
-    """Accepted without an answer, the command shows only once the outlet is read."""
+    """Accepted without an answer: then the action reads the outlet before it returns."""
 
     async def run() -> None:
         rig = Rig()
         rig.read_state = actual
         rig.script = [{"code": "000000", "data": data}]
         await rig.entity.async_turn_on()
-        assert rig.entity.is_on is False
-        await asyncio.sleep(0.08)
-        assert rig.entity.is_on is (actual == "open")
+        assert rig.shown[-1] is (actual == "open")
+        assert rig.calls == ["open", "read"]
+        await asyncio.sleep(0.08)  # It may have been busy, or not switched yet.
+        assert rig.calls == ["open", "read", "read"]
 
     asyncio.run(run())
 
@@ -522,6 +523,30 @@ def test_late_reply_does_not_overwrite_a_newer_state(
         await command
         assert True not in rig.shown
         assert rig.entity.is_on is False
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("report", ["older", "newer"])
+def test_answer_is_ordered_against_the_report_that_a_read_returns(report: str) -> None:
+    """The hub answers a read, sent after ON, from a report before or after ON's answer."""
+
+    async def run() -> None:
+        rig = Rig()
+
+        async def read() -> dict:
+            age = timedelta(minutes=10) if report == "older" else timedelta(0)
+            return {"state": "closed", "reportAt": (datetime.now(UTC) - age).isoformat()}
+
+        rig.read, rig.script = read, [{"state": "open"}]
+        release = rig.hold_reply(0)
+        command = asyncio.ensure_future(rig.entity.async_turn_on())
+        await rig.sent("open")
+        await asyncio.sleep(0.01)
+        await rig.poll()
+        release.set()
+        await command
+        assert rig.entity.is_on is (report == "older")
 
     asyncio.run(run())
 
@@ -1006,8 +1031,13 @@ def test_last_attempt_waits_for_the_late_report_too() -> None:
 
     async def run() -> None:
         rig = Rig()
+        rig.coordinator._live_reads_failing.add(rig.device_id)
+        rig.coordinator._note_poll_failure(rig.device_id)
         rig.script = [BUSY, BUSY, rig.busy("open", late=True)]
         await rig.entity.async_turn_on()
+        # It answers again, so polling doesn't wait any longer.
+        assert not rig.coordinator._live_reads_failing
+        assert not rig.coordinator._poll_backed_off(rig.device_id)
         assert rig.calls == ["open"] * 3
         assert rig.entity.is_on is True
         assert rig.online is True
@@ -1020,11 +1050,15 @@ def test_silent_outlet_fails_and_goes_offline() -> None:
 
     async def run() -> None:
         rig = Rig()
-        rig.script = [BUSY, BUSY, BUSY]
+        rig.script = [{"state": "closed"}, BUSY, BUSY, BUSY]
+        await rig.entity.async_turn_off()
+        await asyncio.sleep(0.08)
         with pytest.raises(ApiError):
             await rig.entity.async_turn_on()
-        assert rig.calls == ["open"] * 3
         assert rig.online is False
+        # A read would hold up those of the other devices for nothing.
+        await asyncio.sleep(0.08)
+        assert rig.calls == ["closed", "read", "open", "open", "open"]
 
     asyncio.run(run())
 
@@ -1048,6 +1082,118 @@ def test_quick_presses_share_one_read_after_the_last_command() -> None:
         assert rig.calls == ["open", "closed"]
         await asyncio.sleep(0.08)
         assert rig.calls == ["open", "closed", "read"]
+
+    asyncio.run(run())
+
+
+def test_unanswered_command_waits_for_the_older_one_before_its_read() -> None:
+    """OFF is accepted without an answer while ON is still in progress."""
+
+    async def run() -> None:
+        rig = Rig("open")
+        off_done = asyncio.Event()
+
+        async def slow() -> dict:
+            await off_done.wait()
+            return {}
+
+        rig.script = [slow, {}]
+        first = asyncio.ensure_future(rig.entity.async_turn_on())
+        await rig.sent("open")
+        await rig.entity.async_turn_off()
+        assert rig.calls == ["open", "closed"]
+        off_done.set()
+        await first
+        await asyncio.sleep(0.08)
+        assert rig.calls == ["open", "closed", "read"]
+
+    asyncio.run(run())
+
+
+def test_command_during_an_immediate_read_leaves_one_read_for_later() -> None:
+    """ON is accepted without an answer and read; OFF is done before that ends."""
+
+    async def run() -> None:
+        rig = Rig()
+        rig.script = [{}, {"state": "closed"}]
+        release = rig.hold_reply(1)
+        first = asyncio.ensure_future(rig.entity.async_turn_on())
+        await rig.sent("open", "read")
+        await rig.entity.async_turn_off()
+        release.set()
+        await first
+        await asyncio.sleep(0.1)
+        assert rig.calls == ["open", "read", "closed", "read"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", ["timeout", "cancelled"])
+def test_outlet_is_read_when_the_command_may_have_worked(ending: str) -> None:
+    """Nothing shows what became of ON; the read tells."""
+
+    async def run() -> None:
+        rig = Rig()
+
+        async def no_answer() -> Exception:
+            if ending == "cancelled":
+                command.cancel()
+            return TimeoutError()
+
+        rig.script = [no_answer, no_answer]
+        command = asyncio.ensure_future(rig.entity.async_turn_on())
+        with pytest.raises((TimeoutError, asyncio.CancelledError)):
+            await command
+        rig.read_state = "open"
+        await asyncio.sleep(0.08)
+        assert rig.calls[-1] == "read"
+        assert rig.entity.is_on is True
+
+    asyncio.run(run())
+
+
+def test_command_drops_a_read_that_waits_for_its_turn() -> None:
+    """The delay is over, but another device is being read: nothing went out yet."""
+
+    async def run() -> None:
+        rig = Rig()
+        rig.script = [{"state": "open"}, {"state": "closed"}]
+        async with rig.coordinator._live_read_lock:
+            await rig.entity.async_turn_on()
+            await asyncio.sleep(0.05)
+            _ticket, read = rig.coordinator._delayed_reads[rig.device_id]
+            command = asyncio.ensure_future(rig.entity.async_turn_off())
+            await rig.sent("open", "closed")
+            assert read.cancelled()
+        await command
+        assert rig.calls == ["open", "closed"]
+        await asyncio.sleep(0.08)
+        assert rig.calls == ["open", "closed", "read"]
+
+    asyncio.run(run())
+
+
+def test_command_during_the_read_stops_its_retries() -> None:
+    """The read that follows OFF replaces them."""
+
+    async def run() -> None:
+        rig = Rig()
+        answers = [BUSY]
+
+        async def read() -> dict:
+            if answers:
+                raise answers.pop()
+            return {"state": "closed", "power": 0}
+
+        rig.read = read
+        rig.script = [{"state": "open"}, {"state": "closed"}]
+        release = rig.hold_reply(1)
+        await rig.entity.async_turn_on()
+        await rig.sent("open", "read")
+        await rig.entity.async_turn_off()
+        release.set()
+        await asyncio.sleep(0.1)
+        assert rig.calls == ["open", "read", "closed", "read"]
 
     asyncio.run(run())
 
@@ -1140,8 +1286,9 @@ def test_no_read_once_the_outlet_was_removed(removed: str, comes_back: bool) -> 
             rig.script = [removed_meanwhile]
             await rig.entity.async_turn_on()
         else:
+            rig.script = [{"state": "open"}]
             await rig.entity.async_turn_on()
-            read = rig.coordinator._delayed_reads[rig.device_id]
+            _ticket, read = rig.coordinator._delayed_reads[rig.device_id]
             await remove()
             await asyncio.sleep(0)
             assert read.cancelled()
@@ -1173,8 +1320,9 @@ def test_no_read_once_yolink_is_unloaded(unloaded: str) -> None:
             rig.script = [unloaded_meanwhile]
             await rig.entity.async_turn_on()
         else:
+            rig.script = [{"state": "open"}]
             await rig.entity.async_turn_on()
-            read = rig.coordinator._delayed_reads[rig.device_id]
+            _ticket, read = rig.coordinator._delayed_reads[rig.device_id]
             await rig.coordinator.async_shutdown()
             await asyncio.sleep(0)
             assert read.cancelled()

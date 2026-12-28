@@ -267,8 +267,9 @@ class _ReadTicket:
     ``first_sequence`` is the place of the read's first request: a read fails
     only as a whole, so anything that showed the device online since then
     contradicts the failure (``_note_availability``). ``hub_time`` is when the
-    hub answered, and ``clock`` the hub clock that time is from
-    (``HubClock.changes``).
+    hub answered, or the report time in the reply once that was applied, and
+    ``clock`` the hub clock that time is from (``HubClock.changes``). ``dropped`` is set once a new command replaced the
+    read: nothing more is sent for it, but the reply to what went out counts.
     """
 
     device_id: str
@@ -278,6 +279,7 @@ class _ReadTicket:
     first_sequence: int = 0
     hub_time: datetime | None = None
     clock: int = 0
+    dropped: bool = False
 
 
 class _StaleReadError(Exception):
@@ -647,8 +649,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Per device, the commands in progress and whether the device has shown
         # them (see _async_send_command_with_transport_recovery).
         self._command_evidence: dict[str, list[_CommandEvidence]] = {}
-        # The read that is to follow a device's latest command after a delay.
-        self._delayed_reads: dict[str, asyncio.Task[None] | Any] = {}
+        # The read that is to follow a device's latest command after a delay, and
+        # the devices that such a read is due for once their commands have ended.
+        self._delayed_reads: dict[str, tuple[_ReadTicket, asyncio.Task[None] | Any]] = {}
+        self._reads_due: set[str] = set()
         self._device_generations: dict[str, int] = {}
         # One order for reads and commands as they are sent and MQTT updates as
         # they are applied.
@@ -1696,8 +1700,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         offline mark, a placeholder) are never recorded, and MQTT getState echoes
         never get here (see ``_on_device_event``).
         """
-        timed = _parse_timestamp(payload.get("reportAt")) is not None
+        reported_at = _parse_timestamp(payload.get("reportAt"))
+        timed = reported_at is not None
         if read is not None:
+            read.hub_time = reported_at or read.hub_time
             for applied in (
                 (self._applied_reads,)
                 if timed
@@ -1828,10 +1834,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def _stamp_ticket(self, ticket: _ReadTicket) -> None:
         """Record that a request for a ticket's read goes out now.
 
-        Every request passes here first, so none is sent once the device left,
-        came back or YoLink is stopping: _StaleReadError is raised instead.
+        Every request passes here first, so none is sent once the device left or
+        came back, YoLink is stopping or a new command replaced the read:
+        _StaleReadError is raised instead.
         """
-        if not self._ticket_is_current(ticket):
+        if ticket.dropped or not self._ticket_is_current(ticket):
             raise _StaleReadError(ticket.device_id)
         ticket.sent_at = monotonic()
         ticket.sequence = next(self._send_order)
@@ -2055,6 +2062,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 if attempt < attempts or outlet:
                     await asyncio.sleep(1)
                 if outlet and evidence.carried_out:
+                    self._note_write_succeeded(device_id, generation, evidence.after)
                     return {}
                 if evidence.superseded or not self._device_is_current(
                     device_id, generation
@@ -2185,6 +2193,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self,
         device: Device,
         params: dict[str, Any],
+        evidence: _CommandEvidence | None = None,
     ) -> dict[str, Any]:
         """Send a command, recovering one ambiguous transport failure.
 
@@ -2199,7 +2208,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         device_id = device.device_id
         generation = self._device_generations.get(device_id, 0)
-        evidence = _CommandEvidence(params)
+        evidence = evidence or _CommandEvidence(params)
         pending = self._command_evidence.setdefault(device_id, [])
         for older in pending:
             if older.params.keys() & params.keys():
@@ -3647,6 +3656,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # replacement's updates as evidence (it stops on the generation anyway).
         self._command_evidence.pop(device_id, None)
         self._cancel_delayed_read(device_id)
+        self._reads_due.discard(device_id)
         self._device_generations[device_id] = self._device_generations.get(device_id, 0) + 1
 
     def settled_meter_volume(
@@ -3937,8 +3947,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Send a command to a device and refresh its authoritative state.
 
         With ``read_delay`` this returns once the command is done, and the device
-        is read that many seconds later. The read follows the latest command,
-        whether it succeeded or not: another one before then postpones it.
+        is read that many seconds later. Another command before then postpones
+        the read. If the device doesn't show the latest command's values by the
+        time the hub has accepted it, it is also read at once, as without
+        ``read_delay``.
         """
         device = self._devices.get(device_id)
         if not device:
@@ -3948,46 +3960,85 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         generation = self._device_generations.get(device_id, 0)
         if read_delay is None:
             result = await self._async_send_command_with_transport_recovery(device, params)
-            await self._async_read_back(device, generation)
+            await self._async_read_back(device, _ReadTicket(device_id, generation))
             return result
-        self._cancel_delayed_read(device_id)
+        if self._cancel_delayed_read(device_id, if_sent=False):
+            self._reads_due.add(device_id)
+        evidence = _CommandEvidence(params)
         try:
-            return await self._async_send_command_with_transport_recovery(device, params)
-        finally:
-            # Another command still in progress schedules the read when it ends.
-            if device_id not in self._command_evidence and self._device_is_current(
-                device_id, generation
+            result = await self._async_send_command_with_transport_recovery(
+                device, params, evidence
+            )
+        except (ApiError, HomeAssistantError, *NOT_SENT_ERRORS):
+            # Refused or unreachable: only a read that this command postponed is due.
+            raise
+        except BaseException:
+            self._reads_due.add(device_id)
+            raise
+        else:
+            self._reads_due.add(device_id)
+            if not (
+                evidence.superseded
+                or device_id in self._command_evidence
+                or self._state_matches_command(self._states.get(device_id, {}), params)
             ):
-                self._delayed_reads[device_id] = self._create_background_task(
-                    self._async_read_back_later(device, generation, read_delay),
-                    "yolocal_delayed_read",
-                )
+                await self._async_read_back(device, _ReadTicket(device_id, generation))
+            return result
+        finally:
+            self._start_delayed_read(device, generation, read_delay)
 
-    def _cancel_delayed_read(self, device_id: str) -> None:
-        """Drop the read that was to follow a device's latest command."""
-        if (read := self._delayed_reads.pop(device_id, None)) is not None:
-            read.cancel()
+    def _start_delayed_read(self, device: Device, generation: int, delay: float) -> None:
+        """Schedule the read due for a device, unless a command is still in progress.
+
+        That one starts the read when it ends.
+        """
+        device_id = device.device_id
+        if device_id not in self._reads_due or device_id in self._command_evidence:
+            return
+        self._reads_due.discard(device_id)
+        if not self._device_is_current(device_id, generation):
+            return
+        ticket = _ReadTicket(device_id, generation)
+        task = self._create_background_task(
+            self._async_read_back_later(device, ticket, delay), "yolocal_delayed_read"
+        )
+        self._delayed_reads[device_id] = ticket, task
+
+    def _cancel_delayed_read(self, device_id: str, *, if_sent: bool = True) -> bool:
+        """Drop the read that was to follow a device's latest command, if any.
+
+        A request that has gone out keeps the hub busy whether or not anyone waits
+        for the reply. So with ``if_sent=False`` it may finish, but is not retried.
+        """
+        if device_id not in self._delayed_reads:
+            return False
+        ticket, task = self._delayed_reads.pop(device_id)
+        ticket.dropped = True
+        if if_sent or not ticket.sequence:
+            task.cancel()
+        return True
 
     async def _async_read_back_later(
-        self, device: Device, generation: int, delay: float
+        self, device: Device, ticket: _ReadTicket, delay: float
     ) -> None:
         """Read a commanded device once it has settled."""
-        await asyncio.sleep(delay)
-        # Once sent, the read keeps the hub busy whether or not anyone waits for
-        # the reply, so from here on a new command no longer drops it.
-        self._delayed_reads.pop(device.device_id, None)
-        await self._async_read_back(device, generation)
+        try:
+            await asyncio.sleep(delay)
+            await self._async_read_back(device, ticket)
+        finally:
+            if self._delayed_reads.get(ticket.device_id, (None,))[0] is ticket:
+                del self._delayed_reads[ticket.device_id]
 
-    async def _async_read_back(self, device: Device, generation: int) -> None:
-        """Read a commanded device, unless it left the hub since ``generation``."""
-        ticket = _ReadTicket(device.device_id, generation)
+    async def _async_read_back(self, device: Device, ticket: _ReadTicket) -> None:
+        """Read a commanded device, if its ticket is still current by then."""
         try:
             state = await self._async_read_state(device, ticket)
             if state is not None:
                 self._apply_command_readback(device, ticket, state)
         except _StaleReadError:
             _LOGGER.debug(
-                "Skipped the follow-up read for %s: it left the hub or YoLink is stopping",
+                "Skipped the follow-up read for %s: it left the hub, YoLink is "
+                "stopping or a new command was given",
                 device.name,
             )
         except Exception:
