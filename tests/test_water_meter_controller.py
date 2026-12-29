@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,6 +35,7 @@ from custom_components.yolocal.number import (
 )
 from custom_components.yolocal.sensor import (
     YoLocalBatterySensor,
+    YoLocalWaterFlowRateSensor,
     YoLocalWaterMeterReadingSensor,
     build_sensor_entities,
     water_meter_volume,
@@ -135,6 +137,182 @@ def test_ys5018_flow_reports_replay(monkeypatch) -> None:
     _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0010.json")
     assert values() == pytest.approx((259866.4, 2.0, 464.1))
     assert f"{device.device_id}_dailyUsage_times" not in readings
+
+
+def _flow_rate_sensors(coordinator, device) -> list[YoLocalWaterFlowRateSensor]:
+    """Return the flow rate sensors built for a device."""
+    return [
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if isinstance(entity, YoLocalWaterFlowRateSensor)
+    ]
+
+
+def test_ys5018_flow_rate_replay(monkeypatch) -> None:
+    """The flow rate counts 0.1 L/min: 32 is 3.2 L/min."""
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
+    )
+    coordinator._devices[device.device_id] = device
+    _replay_flowsmart_report(coordinator, monkeypatch, "mqtt_0001.json")
+    [rate] = _flow_rate_sensors(coordinator, device)
+    assert rate.unique_id == f"{device.device_id}_flowRate"
+    assert rate.native_value == 0
+
+    for name, expected in (
+        ("mqtt_0003.json", 3.2),
+        ("mqtt_0004.json", 0),
+        ("mqtt_0006.json", 2.9),
+        ("mqtt_0010.json", 0),
+    ):
+        _replay_flowsmart_report(coordinator, monkeypatch, name)
+        assert rate.native_value == pytest.approx(expected)
+
+
+def test_ys5018_flow_rate_agrees_with_the_meter_over_a_steady_run(monkeypatch) -> None:
+    """Twelve minutes of captured flow: the rate accounts for what the meter counted."""
+    coordinator = make_coordinator()
+    device = make_device(
+        device_id="WaterMeterController-2", device_type="WaterMeterController", model="YS5018-UC"
+    )
+    coordinator._devices[device.device_id] = device
+    [rate] = _flow_rate_sensors(coordinator, device)
+    [meter] = [
+        entity
+        for entity in build_sensor_entities(coordinator, device)
+        if entity.unique_id == f"{device.device_id}_meter"
+    ]
+    samples = []
+    for number in range(1, 6):
+        name = f"flow_run/mqtt_{number:04d}.json"
+        payload = json.loads((CAPTURES / "WaterMeterController-2" / name).read_text())
+        message = payload["mqtt_payload"]
+        if message["event"].endswith(".getState"):
+            # The hub's copy of a poll's reply; the poll itself brings the same data.
+            coordinator._states[device.device_id] = coordinator._merge_state_payload(
+                coordinator.get_state(device.device_id),
+                coordinator._normalize_http_state(message["data"], device),
+            )
+        else:
+            _replay_flowsmart_report(coordinator, monkeypatch, name)
+        samples.append((message["time"] / 60_000, rate.native_value, meter.native_value))
+    assert [sample[1] for sample in samples] == pytest.approx([0, 7.6, 7.2, 6.9, 0])
+
+    predicted = 0.0
+    for (start, before, _), (end, after, _) in pairwise(samples[1:]):
+        # The rate in between is the average of both ends; the last one is the stop.
+        predicted += (end - start) * ((before + after) / 2 if after else before)
+    assert predicted == pytest.approx(samples[-1][2] - samples[1][2], rel=0.03)
+
+
+@pytest.mark.parametrize("model", ["YS5009-UC", None])
+def test_flow_rate_only_for_an_identified_ys5018(model: str | None) -> None:
+    """Other models have no confirmed flow rate."""
+    device = make_device(device_type="WaterMeterController", model=model)
+    assert _flow_rate_sensors(make_coordinator(), device) == []
+
+
+@pytest.mark.parametrize(
+    ("rate", "attributes", "expected"),
+    [
+        (32, {"meterStepFactor": 10, "meterUnit": 3}, 3.2),
+        (None, {"meterStepFactor": 10, "meterUnit": 3}, None),
+        (32, None, None),
+        # Not confirmed: another unit or step factor.
+        (32, {"meterStepFactor": 10, "meterUnit": 0}, None),
+        (32, {"meterStepFactor": 100, "meterUnit": 3}, None),
+    ],
+)
+def test_flow_rate_needs_a_rate_and_the_confirmed_setup(rate, attributes, expected) -> None:
+    """The flow rate is unknown unless its unit is confirmed."""
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {
+        "state": {"flowRate": rate, "attributes": attributes}
+    }
+    [sensor] = _flow_rate_sensors(coordinator, device)
+    assert sensor.native_value == (None if expected is None else pytest.approx(expected))
+
+
+def _flowing_meter(attributes: dict | None):
+    """Return a coordinator, a YS5018-UC and its flow rate sensor, with water flowing.
+
+    The report is a captured one (``flowRate`` 29); only its attributes differ.
+    """
+    report = json.loads((CAPTURES / "WaterMeterController-2/mqtt_0006.json").read_text())
+    data = dict(report["mqtt_payload"]["data"])
+    if attributes is None:
+        del data["attributes"]
+    else:
+        data["attributes"] = {**data["attributes"], **attributes}
+    coordinator = make_coordinator()
+    device = make_device(device_type="WaterMeterController", model="YS5018-UC")
+    coordinator._devices[device.device_id] = device
+
+    def update(payload: dict) -> None:
+        coordinator._states[device.device_id] = coordinator._merge_device_state(
+            device.device_id, payload
+        )
+
+    update(data)
+    [sensor] = _flow_rate_sensors(coordinator, device)
+    return update, sensor, data
+
+
+@pytest.mark.parametrize(
+    ("before", "change"),
+    [
+        ({"meterUnit": 0}, {"meterUnit": 3}),
+        ({"meterStepFactor": 100}, {"meterStepFactor": 10}),
+        ({"meterUnit": 0}, {"meterUnit": 3, "meterStepFactor": 10}),
+        (None, {"meterUnit": 3, "meterStepFactor": 10}),
+    ],
+    ids=["unit", "step-factor", "both-sent", "setup-was-unknown"],
+)
+def test_flow_rate_from_another_setup_is_not_converted(before, change) -> None:
+    """A settings update without a rate must not give the last rate a new unit."""
+    update, sensor, data = _flowing_meter(before)
+    assert sensor.native_value is None
+
+    update({"attributes": change})
+    assert sensor.native_value is None
+    update({"attributes": {"leakLimit": 38}})
+    assert sensor.native_value is None
+
+    update({"state": {**data["state"], "flowRate": 31}, "attributes": change})
+    assert sensor.native_value == pytest.approx(3.1)
+
+
+def test_flow_rate_reported_with_a_new_setup_is_shown() -> None:
+    """A full report brings the rate and the setup it was measured with."""
+    update, sensor, data = _flowing_meter({"meterUnit": 0})
+    assert sensor.native_value is None
+    update(data | {"attributes": {**data["attributes"], "meterUnit": 3}})
+    assert sensor.native_value == pytest.approx(2.9)
+
+
+def test_flow_rate_does_not_return_with_its_old_setup() -> None:
+    """After a change and back, the rate stays unknown until the meter reports one."""
+    update, sensor, _data = _flowing_meter({})
+    assert sensor.native_value == pytest.approx(2.9)
+    update({"attributes": {"meterUnit": 0}})
+    assert sensor.native_value is None
+    update({"attributes": {"meterUnit": 3}})
+    assert sensor.native_value is None
+
+
+@pytest.mark.parametrize(
+    "settings", [{"leakLimit": 20}, {"meterUnit": 3}, {"meterUnit": 3, "meterStepFactor": 10}]
+)
+def test_flow_rate_survives_settings_that_keep_the_setup(settings) -> None:
+    """Only a changed unit or step factor makes the last rate unusable."""
+    update, sensor, _data = _flowing_meter({})
+    update({"attributes": settings})
+    assert sensor.native_value == pytest.approx(2.9)
+    update({"battery": 4})
+    assert sensor.native_value == pytest.approx(2.9)
 
 
 def test_ys5018_http_read_matches_its_mqtt_report() -> None:
@@ -1075,6 +1253,7 @@ def test_scan_that_identifies_a_ys5018_refreshes_its_readings_and_entities(monke
     daily = by_unique_id[f"{device_id}_dailyUsage_amount"]
     assert meter.native_value is None  # Not 254.5096 (the YS5009-UC conversion).
     assert daily.native_value is None
+    assert f"{device_id}_flowRate" not in by_unique_id  # Its unit is not known yet.
     assert f"{device_id}_alarm_highTemp" not in by_unique_id
 
     identified = make_device(device_id=device_id, device_type="WaterMeterController", model="YS5018-UC")
@@ -1089,6 +1268,7 @@ def test_scan_that_identifies_a_ys5018_refreshes_its_readings_and_entities(monke
 
     assert meter.native_value == pytest.approx(254509.6)
     assert daily.native_value == pytest.approx(0.1)
+    assert f"{device_id}_flowRate" in {entity.unique_id for entity in added}
     alarms = {
         entity.unique_id
         for entity in added
