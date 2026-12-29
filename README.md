@@ -72,6 +72,8 @@ This project includes additional entities and diagnostics, not available in the 
   - YS5018-UC alarms instead: `Leak alarm`, `Amount overrun alarm`, `Duration overrun alarm`, `Open reminder alarm`, `Reminder alarm`, `High temperature alarm`, `Low temperature alarm`, `High flow rate alarm`, `Low flow rate alarm`
   - `Leak alarm` is a moisture sensor like the LeakSensor's own, so it also shows on Home Assistant's Security page. The other alarms are diagnostic.
 
+As in the cloud integration, every device also has a `Signal strength` sensor (disabled by default, unknown when the hub sends `0`), and the YS5018-UC a `Temperature` sensor.
+
 Diagnostics entities listed as "bug" are being returned from the Yolink local API in JSON responses, but not actually applicable to the specific models. This integration merely exposes them. The values are bogus, and should be ignored.
 This bug would be best fixed by Yolink in their local API implementation, rather than manually blacklisted in this project.
 

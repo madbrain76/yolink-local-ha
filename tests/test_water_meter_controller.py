@@ -1284,6 +1284,9 @@ def test_scan_that_identifies_a_ys5018_refreshes_its_readings_and_entities(monke
     }
     # Entities that apply to both models are the same objects, never rebuilt.
     assert len(added) == len({id(entity) for entity in added})
+    # Only a YS5018-UC has a temperature, so that one is new.
+    assert f"{device_id}_temperature" not in by_unique_id
+    assert f"{device_id}_temperature" in {entity.unique_id for entity in added}
     assert {f"{device_id}_meter", f"{device_id}_alarm_leak"} <= {
         entity.unique_id for entity in added if entity.unique_id not in removed
     }
