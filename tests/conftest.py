@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -438,10 +439,12 @@ def _install_homeassistant_stubs() -> None:
         BATTERY = "battery"
         ENERGY = "energy"
         POWER = "power"
+        VOLUME_FLOW_RATE = "volume_flow_rate"
         TIMESTAMP = "timestamp"
         TEMPERATURE = "temperature"
         HUMIDITY = "humidity"
         WATER = "water"
+        SIGNAL_STRENGTH = "signal_strength"
 
     class SensorStateClass:
         MEASUREMENT = "measurement"
@@ -592,6 +595,7 @@ def _install_homeassistant_stubs() -> None:
 
     const = ModuleType("homeassistant.const")
     const.PERCENTAGE = "%"
+    const.SIGNAL_STRENGTH_DECIBELS_MILLIWATT = "dBm"
     const.CONF_DEVICE_ID = "device_id"
     const.CONF_DOMAIN = "domain"
     const.CONF_PLATFORM = "platform"
@@ -609,6 +613,9 @@ def _install_homeassistant_stubs() -> None:
     class UnitOfPower:
         WATT = "W"
 
+    class UnitOfVolumeFlowRate:
+        LITERS_PER_MINUTE = "L/min"
+
     class UnitOfVolume:
         LITERS = "L"
 
@@ -616,6 +623,7 @@ def _install_homeassistant_stubs() -> None:
     const.UnitOfEnergy = UnitOfEnergy
     const.UnitOfPower = UnitOfPower
     const.UnitOfVolume = UnitOfVolume
+    const.UnitOfVolumeFlowRate = UnitOfVolumeFlowRate
 
     homeassistant.core = core
     homeassistant.config_entries = config_entries
@@ -821,8 +829,15 @@ def _install_runtime_dependency_stubs() -> None:
     aiohttp = ModuleType("aiohttp")
 
     class ClientSession:
+        def __init__(self, *, trace_configs: Iterable[object] = ()) -> None:
+            self.trace_configs = list(trace_configs)
+
         async def close(self) -> None:
             return None
+
+    class TraceConfig:
+        def __init__(self) -> None:
+            self.on_request_headers_sent: list[object] = []
 
     class ClientConnectionError(Exception):
         """Minimal aiohttp connection error stub."""
@@ -830,13 +845,10 @@ def _install_runtime_dependency_stubs() -> None:
     class ClientConnectorError(ClientConnectionError):
         """No connection could be made."""
 
-    class ConnectionTimeoutError(ClientConnectionError, TimeoutError):
-        """Making a connection took too long."""
-
     aiohttp.ClientSession = ClientSession
+    aiohttp.TraceConfig = TraceConfig
     aiohttp.ClientConnectionError = ClientConnectionError
     aiohttp.ClientConnectorError = ClientConnectorError
-    aiohttp.ConnectionTimeoutError = ConnectionTimeoutError
     sys.modules["aiohttp"] = aiohttp
 
     paho = ModuleType("paho")

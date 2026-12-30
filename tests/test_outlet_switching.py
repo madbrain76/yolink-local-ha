@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextvars import Context
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,10 +41,17 @@ class _HubReply:
 
     status = 200
 
-    def __init__(self, body: Coroutine[None, None, dict]) -> None:
-        self._body = body
+    def __init__(
+        self, body: Coroutine[None, None, dict], about_to_send: Callable[[], None]
+    ) -> None:
+        self._body, self._about_to_send = body, about_to_send
 
     async def __aenter__(self) -> _HubReply:
+        try:
+            self._about_to_send()
+        except BaseException:
+            self._body.close()
+            raise
         # The hub is another machine: what happens there isn't part of the request.
         self._answer = await asyncio.create_task(self._body, context=Context())
         return self
@@ -100,6 +107,7 @@ class Rig:
         self.read_state = state
         self.ahead: timedelta | None = timedelta(0)
         self.held: dict[int, asyncio.Event] = {}
+        self.connected = True
         self.coordinator._client = YoLinkClient(
             "127.0.0.1", self, self, clock=self.coordinator._hub_clock
         )
@@ -108,9 +116,13 @@ class Rig:
         """Give the client a token, as its token manager."""
         return "token"
 
-    def post(self, _url: str, *, json: dict, **_kwargs: object) -> _HubReply:
+    def post(
+        self, _url: str, *, json: dict, trace_request_ctx: Callable[[], None], **_kwargs: object
+    ) -> _HubReply:
         """Take a request, as the client's HTTP session."""
-        return _HubReply(self._reply(json))
+        if not self.connected:
+            raise TimeoutError
+        return _HubReply(self._reply(json), trace_request_ctx)
 
     async def _reply(self, request: dict) -> dict:
         method, number = request["method"].partition(".")[2], len(self.calls)
@@ -492,6 +504,7 @@ def test_action_returns_with_its_own_answer_after_a_late_report(
                 await first
         await rig.entity.async_turn_off()
         assert rig.entity.is_on is False
+        assert "read" not in rig.calls  # The answer showed it.
         off_done.set()
         if switched_on != "by hand":
             await first
@@ -823,6 +836,24 @@ def test_report_from_before_the_command_does_not_stop_the_retry() -> None:
     asyncio.run(run())
 
 
+def test_report_does_not_stop_the_retry_if_the_hub_clock_was_set() -> None:
+    """A report from 5 s before ON looks new, as the hub's clock was set 5 s ahead."""
+
+    async def run() -> None:
+        rig = Rig()
+
+        def busy() -> Exception:
+            rig.report("open")
+            rig.ahead = timedelta(seconds=5)  # The 000201 shows the clock change.
+            return BUSY
+
+        rig.script = [busy, {"state": "open"}]
+        await rig.entity.async_turn_on()
+        assert rig.calls == ["open", "open"]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("on_command", ["done", "still in progress"])
 def test_quick_off_is_confirmed_by_the_change_the_outlet_reports(on_command: str) -> None:
     """ON then OFF: the cache still says off, but the reports show on, then off."""
@@ -1148,6 +1179,21 @@ def test_outlet_is_read_when_the_command_may_have_worked(ending: str) -> None:
         await asyncio.sleep(0.08)
         assert rig.calls[-1] == "read"
         assert rig.entity.is_on is True
+
+    asyncio.run(run())
+
+
+def test_no_read_after_a_command_that_was_never_sent() -> None:
+    """Without a connection to the hub, ON can't have changed anything."""
+
+    async def run() -> None:
+        rig = Rig()
+        rig.connected = False
+        with pytest.raises(TimeoutError):
+            await rig.entity.async_turn_on()
+        rig.connected = True
+        await asyncio.sleep(0.08)
+        assert rig.calls == []
 
     asyncio.run(run())
 

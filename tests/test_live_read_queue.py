@@ -25,6 +25,7 @@ from yolink_test_helpers import (
     make_device,
     make_device_id,
     make_hub_clock,
+    moments_later,
     refresh_states,
     run_background_tasks,
 )
@@ -377,7 +378,7 @@ def test_transport_recovery_does_not_resend_a_command_mqtt_already_shows(
             deliver_mqtt_report(
                 coordinator,
                 outlet,
-                reported_at=now + timedelta(seconds=1),
+                reported_at=moments_later(),
                 power=2,
                 outlet_state="close",
             )
@@ -1176,7 +1177,7 @@ def test_offline_deadline_is_published_before_the_cached_reads_finish(monkeypatc
             return {"state": {"state": "normal"}}
 
         coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
-        refresh = asyncio.ensure_future(coordinator._async_update_data())
+        refresh = asyncio.ensure_future(refresh_states(coordinator))
         await _let_tasks_run()
         assert not refresh.done()
         assert seen == [False]
@@ -1508,7 +1509,7 @@ def test_transport_recovery_confirms_only_from_fresh_switch_fields(
     monkeypatch, during_recovery: str, expected_commands: int
 ) -> None:
     """After setState and its check read both time out, only a fresh switch value counts."""
-    now, coordinator, outlet, _hub_devices, get_devices = _recovering_outlet(
+    _now, coordinator, outlet, _hub_devices, get_devices = _recovering_outlet(
         monkeypatch, {"online": True, "state": {"state": "close", "power": 1}}
     )
     commands: list[dict] = []
@@ -1519,7 +1520,7 @@ def test_transport_recovery_confirms_only_from_fresh_switch_fields(
             deliver_mqtt_report(
                 coordinator,
                 outlet,
-                reported_at=now + timedelta(seconds=1),
+                reported_at=moments_later(),
                 power=2,
                 outlet_state=None if during_recovery == "power-only report" else "close",
             )
@@ -2322,16 +2323,12 @@ def test_device_added_back_starts_without_the_old_untimed_update(monkeypatch) ->
 
 
 def _switch_event(outlet: Device, state: str, **data: object) -> DeviceEvent:
-    """An Outlet.StatusChange, which carries no report time.
-
-    The hub stamps it a tenth of a second from now: a device takes that long to
-    answer a command, and a stamp from the moment of sending would prove nothing.
-    """
+    """An Outlet.StatusChange, which carries no report time."""
     return DeviceEvent.from_payload(
         {
             "deviceId": outlet.device_id,
             "event": "Outlet.StatusChange",
-            "time": int(datetime.now(UTC).timestamp() * 1000) + 100,
+            "time": int(moments_later().timestamp() * 1000),
             "data": {"state": state, **data},
         }
     )
@@ -2569,8 +2566,6 @@ def test_check_read_answered_from_an_older_report_confirms_nothing(
     reply = capture["response"]["data"]
     now = datetime.fromisoformat(reply["reportAt"]) + timedelta(hours=2)
     _pin_clock(monkeypatch, now)
-    if reported == "after the command":
-        reply["reportAt"] = (datetime.now(UTC) + timedelta(seconds=2)).isoformat()
     coordinator = make_coordinator()
     valve = make_device(device_type="WaterMeterController", model="YS5009-UC")
     coordinator._devices[valve.device_id] = valve
@@ -2584,6 +2579,8 @@ def test_check_read_answered_from_an_older_report_confirms_nothing(
         return {}
 
     async def get_state(_device: Device) -> dict[str, object]:
+        if reported == "after the command":
+            reply["reportAt"] = moments_later().isoformat()
         return reply
 
     coordinator._client = SimpleNamespace(
@@ -2598,15 +2595,15 @@ def test_check_read_answered_from_an_older_report_confirms_nothing(
 
 @pytest.mark.parametrize("source", ["MQTT report", "check read"])
 @pytest.mark.parametrize("hub_ahead", [0, 60, -60])
-@pytest.mark.parametrize(("made", "expected_commands"), [(-5, 2), (1, 1)])
+@pytest.mark.parametrize(("made", "expected_commands"), [("before", 2), ("after", 1)])
 def test_command_is_confirmed_only_by_a_report_made_after_it(
-    monkeypatch, source: str, hub_ahead: int, made: int, expected_commands: int
+    monkeypatch, source: str, hub_ahead: int, made: str, expected_commands: int
 ) -> None:
     """When the report was made decides, on the hub's clock, not when it arrives.
 
     A "close" times out and a report with the valve closed arrives, by MQTT
     during the command or as the hub's saved answer to the check read. Made 5 s
-    before the command it proves nothing, made 1 s after it it does. The hub's
+    before the command it proves nothing, made just after it it does. The hub's
     clock can be a minute off Home Assistant's either way.
     """
     now = datetime.now(UTC)
@@ -2616,13 +2613,16 @@ def test_command_is_confirmed_only_by_a_report_made_after_it(
     valve = make_device(device_type="WaterMeterController", model="YS5009-UC")
     coordinator._devices[valve.device_id] = valve
     coordinator._states[valve.device_id] = {"online": True, "state": {"valve": "open"}}
-    made_at = now + timedelta(seconds=hub_ahead + made)
+    made_at = now + timedelta(seconds=hub_ahead - 5)
     commands: list[dict] = []
 
     async def set_state(_device: Device, params: dict) -> dict:
+        nonlocal made_at
         commands.append(params)
         if len(commands) > 1:
             return {}
+        if made == "after":
+            made_at = moments_later(hub_ahead=hub_ahead)
         if source == "MQTT report":
             coordinator._on_device_event(
                 DeviceEvent.from_payload(
@@ -2667,7 +2667,7 @@ def test_coordinator_places_reports_on_the_clock_its_client_learns(monkeypatch) 
         ]
     )
     monkeypatch.setattr(
-        "custom_components.yolocal.coordinator.aiohttp.ClientSession", lambda: session
+        "custom_components.yolocal.coordinator.create_session", lambda: session
     )
 
     async def scenario() -> datetime:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 from custom_components.yolocal.api.client import HubClock, _request_listener
@@ -50,11 +50,21 @@ def make_hub_clock(*, ahead: float = 0) -> HubClock:
     return clock
 
 
+def moments_later(*, hub_ahead: float = 0) -> datetime:
+    """Let a few milliseconds pass; return what the hub's clock then shows.
+
+    What the hub stamps in the same millisecond as a command goes out could be
+    from before it, and it stamps nothing ahead of its time.
+    """
+    sleep(0.005)
+    return datetime.now(UTC) + timedelta(seconds=hub_ahead)
+
+
 class _AnnouncingClient:
     """A stub client that announces its requests like the real one.
 
-    YoLinkClient calls the listener of ``notify_requests`` right before each
-    request goes out; the coordinator counts nothing as sent without that.
+    YoLinkClient calls the listener of ``notify_requests`` as each request goes
+    out; the coordinator counts nothing as sent without that.
     """
 
     def __init__(self, stub: SimpleNamespace) -> None:

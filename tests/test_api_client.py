@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from time import monotonic
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -12,7 +14,13 @@ from yolink_test_helpers import make_app_eui, make_device, make_device_id
 
 import custom_components.yolocal.api.client as client_module
 from custom_components.yolocal.api.auth import TokenManager
-from custom_components.yolocal.api.client import ApiError, HubClock, YoLinkClient
+from custom_components.yolocal.api.client import (
+    ApiError,
+    HubClock,
+    YoLinkClient,
+    create_session,
+    notify_requests,
+)
 
 
 class FakeApiResponse:
@@ -58,8 +66,12 @@ class FakeSession:
         self.results = results
         self.posts: list[dict[str, object]] = []
 
-    def post(self, url: str, **kwargs: object) -> FakePostContext:
-        """Return the next queued POST context."""
+    def post(
+        self, url: str, trace_request_ctx: Callable[[], None] | None = None, **kwargs: object
+    ) -> FakePostContext:
+        """Send a request like a session of ``create_session``, with the next result."""
+        if trace_request_ctx is not None:
+            trace_request_ctx()
         self.posts.append({"url": url, **kwargs})
         return FakePostContext(self.results.pop(0))
 
@@ -199,6 +211,64 @@ def test_hub_clock_gives_the_earliest_time_the_replies_allow() -> None:
     # The clocks may have drifted by a millisecond for every second since.
     earliest = (clock.earliest_time_at(100.2) - noon).total_seconds()
     assert earliest == pytest.approx(160 - 0.001 - 0.1, abs=0.0001)
+
+
+def test_hub_clock_tells_what_was_stamped_after_a_moment(monkeypatch) -> None:
+    """A stamp counts if the hub's clock can only have shown it since then.
+
+    The clock is known to within 0.1 s, and set back by a minute later on. What
+    the hub stamped before that has a time it has yet to reach, or one from
+    before the moment, or came in too soon after the change to tell.
+    """
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock = HubClock()
+
+    def since(moment: float, stamped: float, *, now: float) -> bool:
+        monkeypatch.setattr(client_module, "monotonic", lambda: now)
+        return clock.shows_since(noon + timedelta(seconds=stamped), moment)
+
+    assert not since(0, 1, now=2)  # The hub's time is not known yet.
+    clock.note_reply(noon + timedelta(seconds=0.1), 0, 0.1)
+    assert not since(1, 1.05, now=2)
+    assert since(1, 1.2, now=2)
+    assert not since(1, 2.2, now=2)
+
+    clock.note_reply(noon + timedelta(seconds=-57), 3, 3)
+    assert not since(1, 1.2, now=4)
+    assert not since(5, -54.5, now=6)
+    assert since(14, -45.5, now=15)
+    assert not since(14, 2.5, now=15)
+
+
+def test_session_tells_when_a_request_goes_out() -> None:
+    """aiohttp announces the headers with what the request passed along.
+
+    That stops a request whose listener raises. The token request, which can
+    come first, passes nothing and is not announced.
+    """
+    (trace,) = create_session().trace_configs
+    (announce,) = trace.on_request_headers_sent
+    session = FakeSession([FakeApiResponse({"code": "000000", "data": {}})])
+    passed: list[Callable[[], None]] = []
+    sent: list[str] = []
+
+    def post(url: str, *, trace_request_ctx: Callable[[], None], **kwargs: object) -> object:
+        passed.append(trace_request_ctx)
+        return FakeSession.post(session, url, **kwargs)
+
+    session.post = post
+    client = YoLinkClient("127.0.0.1", FakeTokenManager(), session)
+
+    async def scenario() -> None:
+        with notify_requests(lambda: sent.append("request")):
+            await client.call_method(make_device(device_type="GarageDoor"), "toggle")
+            assert sent == []
+            await announce(session, SimpleNamespace(trace_request_ctx=None), None)
+            assert sent == []
+            await announce(session, SimpleNamespace(trace_request_ctx=passed[0]), None)
+
+    asyncio.run(scenario())
+    assert sent == ["request"]
 
 
 def test_read_request_fails_over_to_secondary_host() -> None:
