@@ -1,6 +1,6 @@
 # Change history
 
-## Unreleased
+## 0.5.10 (2026-12-29)
 
 Changes since the [0.5.9 release](https://github.com/madbrain76/yolink-local-ha/releases/tag/0.5.9).
 
