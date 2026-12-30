@@ -210,9 +210,13 @@ class Rig:
         """Deliver a report that the outlet made ``age`` seconds ago."""
         self.deliver(self.make_report(state, age, event))
 
-    def deliver(self, report: DeviceEvent) -> None:
-        """Deliver a report over MQTT."""
-        self.coordinator._on_device_event(report)
+    def deliver(self, report: DeviceEvent, *, late: bool = False) -> None:
+        """Deliver a report over MQTT.
+
+        One that comes in after what was sent later arrives over the connection to
+        the hub's other address: on one connection, MQTT keeps the order.
+        """
+        self.coordinator._on_device_event(report, {} if late else None)
 
     def make_report(
         self, state: str, age: float = 0, event: str = "StatusChange"
@@ -684,7 +688,7 @@ def test_late_report_does_not_undo_a_later_read(arrives: str) -> None:
         await poll
         if arrives == "after it":
             rig.shown.clear()
-            rig.deliver(late)
+            rig.deliver(late, late=True)
             assert True not in rig.shown
         assert rig.entity.is_on is False
         # It is still something the outlet sent.
@@ -964,7 +968,7 @@ def test_third_quick_press_is_not_confirmed_by_reordered_reports(event: str) -> 
             on = rig.make_report("open", event=event)
             await asyncio.sleep(0.003)
             rig.report("closed", event=event)
-            rig.deliver(on)
+            rig.deliver(on, late=True)
             return BUSY
 
         rig.script = [slow, slow, third, {"state": "open"}]

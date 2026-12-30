@@ -186,7 +186,10 @@ def _lock_v2_2(monkeypatch, payload: dict):
 
 
 def test_older_lock_report_keeps_the_newer_signal(monkeypatch) -> None:
-    """Captured reports delivered in reverse: neither lock state nor signal goes back."""
+    """Captured reports arrive in reverse, the older one over a slower connection.
+
+    Neither the lock state nor the signal goes back.
+    """
     newer = lock_v2_capture("LockV2-2", "mqtt_0075.json")
     older = lock_v2_capture("LockV2-2", "mqtt_0071.json")
     assert older["time"] < newer["time"]
@@ -195,7 +198,7 @@ def test_older_lock_report_keeps_the_newer_signal(monkeypatch) -> None:
     assert sensor.native_value == -64
 
     for payload in (newer, older):
-        coordinator._on_device_event(DeviceEvent.from_payload(payload))
+        coordinator._on_device_event(DeviceEvent.from_payload(payload), connection={})
         assert coordinator.get_state(device.device_id)["state"]["lock"] == "unlocked"
         assert sensor.native_value == -57
 
@@ -221,7 +224,7 @@ def test_older_lock_report_without_a_state_keeps_the_newer_signal(monkeypatch) -
     coordinator, device = _lock_v2_2(monkeypatch, newer)
     sensor = _signal_sensor(coordinator, device)
     for payload in (newer, older):
-        coordinator._on_device_event(DeviceEvent.from_payload(payload))
+        coordinator._on_device_event(DeviceEvent.from_payload(payload), connection={})
         assert sensor.native_value == -57
 
 

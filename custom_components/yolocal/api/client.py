@@ -31,6 +31,13 @@ CLOCK_DRIFT = 0.001
 # the hub stamped before that.
 CLOCK_SETTLING = 10.0
 
+# When the hub sent the last MQTT message of each device: the clock that time is from
+# (``HubClock.changes``), and the time. In that order, so that later ones compare as
+# greater.
+type MessageTimes = dict[str, tuple[int, datetime]]
+# How many messages of a device are remembered, to recognise what is sent again.
+MESSAGES_KEPT = 100
+
 _request_listener: ContextVar[Callable[[], None] | None] = ContextVar(
     "yolocal_request_listener", default=None
 )
@@ -110,7 +117,7 @@ class ApiError(Exception):
 
 
 class HubClock:
-    """The hub's clock, as its API replies show it.
+    """The hub's clock, as its API replies and MQTT messages show it.
 
     Device reports carry the hub's time, which can be ahead of or behind Home
     Assistant's. The hub stamps every reply, errors included, somewhere between
@@ -120,8 +127,10 @@ class HubClock:
     drift. Local times are ``monotonic()`` seconds, so a correction of Home
     Assistant's own clock changes nothing.
 
-    ``changes`` counts the replies that no drift explains: the hub's clock was
-    set. Hub times from before and after such a change can't be compared.
+    ``changes`` counts how often the hub's clock was set. A reply shows that if no
+    drift explains its time, and an MQTT message if it was sent before the one it
+    follows (``note_message``). Hub times from before and after such a change
+    can't be compared.
     """
 
     def __init__(self) -> None:
@@ -131,6 +140,11 @@ class HubClock:
         # The least and the most the hub's clock can be ahead of monotonic(), in
         # seconds, and the monotonic() time that was known at.
         self._known: tuple[float, float, float] | None = None
+        # Per device, when the hub sent its latest MQTT messages, in the order they
+        # first arrived, each with the clock that time is from.
+        self._arrived: dict[str, dict[datetime, int]] = {}
+        # The last ones to arrive without saying on which connection.
+        self._messages: MessageTimes = {}
 
     def _ahead_at(self, local_time: float) -> tuple[float, float] | None:
         """Return the least and the most the hub's clock was ahead at a local time."""
@@ -155,6 +169,56 @@ class HubClock:
                 self.changes += 1
                 self._changed_at = received_at
         self._known = (least, most, received_at)
+
+    def new_connection(self) -> MessageTimes:
+        """Return what ``note_message`` needs to follow a new MQTT connection.
+
+        It brings what the hub sends from now on, so its messages follow the ones
+        that have arrived already, on whichever connection.
+        """
+        return {
+            device_id: max((clock, hub_time) for hub_time, clock in arrived.items())
+            for device_id, arrived in self._arrived.items()
+        }
+
+    def note_message(
+        self,
+        device_id: str,
+        hub_time: datetime | None,
+        connection: MessageTimes | None = None,
+        *,
+        copy: bool = False,
+    ) -> None:
+        """Learn from an MQTT message of a device, as it arrives on a connection.
+
+        MQTT delivers what is published on one topic in that order, and each device
+        has its own topic. A message with an earlier time than the one it follows
+        on its connection was therefore sent later, after the hub's clock was set
+        back. How far is only known from the next reply.
+
+        That says nothing about messages on two connections, one for each address of
+        the hub, where one can overtake another. Nor about a copy of a message that
+        arrived before, on the other connection or because the hub sent it again: it
+        has the same time, from the clock the hub had then. ``copy`` says so of one
+        from before Home Assistant was restarted.
+        """
+        if hub_time is None:
+            return
+        messages = self._messages if connection is None else connection
+        arrived = self._arrived.setdefault(device_id, {})
+        copy = copy or hub_time in arrived
+        sent = arrived.get(hub_time, self.changes), hub_time
+        if sent < messages.get(device_id, sent):
+            if copy:
+                return
+            self.changes += 1
+            self._changed_at = monotonic()
+            self._known = None
+            sent = self.changes, hub_time
+        messages[device_id] = sent
+        arrived[hub_time] = sent[0]
+        if len(arrived) > MESSAGES_KEPT:
+            del arrived[next(iter(arrived))]
 
     def earliest_time_at(self, local_time: float) -> datetime | None:
         """Return the earliest time the hub can have stamped at a local time.

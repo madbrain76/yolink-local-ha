@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from lock_v2_helpers import lock_v2_capture
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
 from custom_components.yolocal.api.mqtt import (
@@ -364,6 +365,61 @@ def test_connect_mqtt_host_uses_host_specific_token(monkeypatch) -> None:
     assert created_clients[0].host == "wifi.local"
     assert created_clients[0].access_token == "token-for-wifi.local"
     assert "wifi.local" in coordinator._mqtt_clients
+
+
+def test_updates_are_ordered_by_the_connection_that_brings_them(monkeypatch) -> None:
+    """Only between the connections to the hub's two addresses can one overtake another.
+
+    Replays LockV2-1's locking (mqtt_0038.json) and unlocking (mqtt_0037.json).
+    Unlocking six seconds earlier, but later on the same connection, happened after
+    the hub's clock was set back, and so it did on a connection made since. On the
+    other connection, it is merely late.
+    """
+    clients: list[object] = []
+
+    class FakeYoLinkMQTTClient(FakeMqttClient):
+        def __init__(self, *, host: str, **_kwargs: object) -> None:
+            super().__init__(host)
+            clients.append(self)
+
+        def subscribe(self, callback) -> None:
+            self.deliver = callback
+
+        def on_disconnect(self, _callback) -> None:
+            pass
+
+        async def connect(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "custom_components.yolocal.coordinator.YoLinkMQTTClient", FakeYoLinkMQTTClient
+    )
+    unlocked, locked = (lock_v2_capture("LockV2-1", f"mqtt_00{n}.json") for n in (37, 38))
+    assert (unlocked["time"], locked["time"]) == (1795014312729, 1795014318793)
+
+    def shown_after(*connections: int) -> str:
+        coordinator = make_coordinator()
+        coordinator._token_manager = FakeHostTokenManager()
+        lock = make_device(device_id="LockV2-1", device_type="LockV2", model="YS7616-UC")
+        coordinator._devices[lock.device_id] = lock
+        clients.clear()
+        for host in ("ethernet.local", "wifi.local"):
+            asyncio.run(coordinator._connect_mqtt_host(host))
+        for connection, payload in zip(connections, (locked, unlocked), strict=True):
+            if connection == len(clients):
+                del coordinator._mqtt_clients["ethernet.local"]  # It was lost.
+                asyncio.run(coordinator._connect_mqtt_host("ethernet.local"))
+            # Now, as an event this old would be ignored.
+            sent_at = now_ms + payload["time"] - locked["time"]
+            event = DeviceEvent.from_payload({**payload, "time": sent_at})
+            clients[connection].deliver(event)
+        return coordinator.get_state(lock.device_id)["state"]["lock"]
+
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    assert shown_after(0, 0) == "unlocked"
+    assert shown_after(0, 1) == "locked"
+    assert shown_after(0, 2) == "unlocked"
+    assert shown_after(1, 2) == "unlocked"
 
 
 def test_mqtt_disconnect_reconnects_missing_host_only() -> None:
