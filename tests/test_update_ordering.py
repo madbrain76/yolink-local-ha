@@ -32,7 +32,12 @@ from yolink_test_helpers import (
     refresh_states,
 )
 
-from custom_components.yolocal.api.client import ApiError, HubClock, YoLinkClient
+from custom_components.yolocal.api.client import (
+    ApiError,
+    HubClock,
+    MessageTimes,
+    YoLinkClient,
+)
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.entity import YoLocalEntity
@@ -59,11 +64,21 @@ def _ms(when: datetime) -> int:
     return int(when.timestamp() * 1000)
 
 
-def _deliver(coordinator, payload: dict, when: datetime | None = None) -> None:
-    """Deliver an MQTT payload, stamped by the hub at ``when`` if given."""
+def _deliver(
+    coordinator,
+    payload: dict,
+    when: datetime | None = None,
+    connection: MessageTimes | None = None,
+) -> None:
+    """Deliver an MQTT payload, stamped by the hub at ``when`` if given.
+
+    One connection delivers a device's messages in the order they were sent. Only
+    on the ``connection`` to the hub's other address can a message come in after
+    one that was sent later. ``{}`` is a connection that has brought nothing yet.
+    """
     if when is not None:
         payload = {**payload, "time": _ms(when), "msgid": str(_ms(when))}
-    coordinator._on_device_event(DeviceEvent.from_payload(payload))
+    coordinator._on_device_event(DeviceEvent.from_payload(payload), connection)
 
 
 # --- Commands, sent by the real client to a simulated hub --------------------
@@ -787,6 +802,61 @@ def test_a_failed_poll_does_not_undo_that_a_device_answered_another_write(write:
     assert YoLocalEntity(coordinator, device).available
 
 
+@pytest.mark.parametrize("reports", ["before the first request", "after the first request"])
+def test_a_failed_poll_counts_from_when_its_first_request_goes_out(reports: str) -> None:
+    """A siren reports while the poll waits for a connection, or after it got one.
+
+    All three requests of the poll then fail. Only a report from after the first
+    one says that the siren can be reached all the same.
+    """
+    siren = _siren()
+    coordinator, hub = _with_hub(siren, {"state": "normal"})
+    requests = 0
+
+    def report() -> None:
+        payload = {"deviceId": siren.device_id, "event": "Siren.Report"}
+        _deliver(coordinator, {**payload, "data": {"state": "normal"}}, datetime.now(UTC))
+
+    async def connect() -> None:
+        if reports == "before the first request":
+            report()
+
+    async def answer(method: str, _params: dict) -> dict:
+        nonlocal requests
+        requests += 1
+        if requests == 1 and reports == "after the first request":
+            report()
+        raise _unreachable(method)
+
+    hub.connect, hub.answer = connect, answer
+    asyncio.run(refresh_states(coordinator))
+
+    assert requests == 3
+    available = YoLocalEntity(coordinator, siren).available
+    assert available is (reports == "after the first request")
+
+
+def test_a_failed_read_is_not_repeated_for_a_device_that_left() -> None:
+    """It doesn't even wait for a connection, which would hold up other reads."""
+    siren = _siren()
+    coordinator, hub = _with_hub(siren, {"state": "normal"})
+    connects = 0
+
+    async def connect() -> None:
+        nonlocal connects
+        connects += 1
+
+    async def answer(method: str, _params: dict) -> dict:
+        coordinator._devices.clear()
+        hub.connect = connect
+        raise _unreachable(method)
+
+    hub.answer = answer
+    asyncio.run(refresh_states(coordinator))
+
+    assert connects == 0
+
+
 def _siren_echo(data: dict) -> dict:
     return {"deviceId": _siren().device_id, "event": "Siren.getState", "data": data}
 
@@ -1060,42 +1130,66 @@ def test_a_confirmed_setting_is_ordered_against_reports_on_the_hub_clock(
     assert report(60, seconds=5) == 60
 
 
-def test_a_confirmed_setting_does_not_replace_what_a_later_read_showed() -> None:
-    """A poll sent after the readback is answered first, with someone's newer change."""
-    coordinator, hub = _with_hub(_lock(), {})
-    change = {"deviceId": "LockV2-1", "event": "LockV2.setAttributes"}
+@pytest.mark.parametrize("update", ["before the write", "during the readback"])
+@pytest.mark.parametrize("answered", ["first", "last"])
+def test_a_confirmed_setting_does_not_replace_what_a_later_read_showed(
+    update: str, answered: str
+) -> None:
+    """Someone changes the setting after the readback, and a poll sent later shows it.
 
-    async def answer(method: str, params: dict) -> dict:
-        if method == "LockV2.setAttributes":
-            return {}
-        if method == "LockV2.getState" and not reading.is_set():
-            reading.set()
-            await coordinator._async_update_data()
-            return {**LOCK_V2_GET_STATE, "attributes": {"soundLevel": 2}}
-        return {**LOCK_V2_GET_STATE, "attributes": {"soundLevel": 1}}
+    The poll's reply can come before the readback's or after it. An MQTT update
+    from before all that makes no difference, even one that arrives in between.
+    """
+    coordinator, hub = _with_hub(_lock(), {})
+    change = {
+        "deviceId": "LockV2-1",
+        "event": "LockV2.setAttributes",
+        "data": {"attributes": {"soundLevel": 3}},
+    }
+    changed_at = datetime.now(UTC) - timedelta(seconds=5)
 
     async def scenario() -> None:
-        nonlocal reading
-        reading = asyncio.Event()
-        await coordinator.async_set_attributes("LockV2-1", {"soundLevel": 2})
+        polling, confirmed = asyncio.Event(), asyncio.Event()
+        polls: list[asyncio.Task] = []
 
-    reading = None
-    hub.answer = answer
-    changed_before = datetime.now(UTC) - timedelta(seconds=5)
-    _deliver(coordinator, {**change, "data": {"attributes": {"soundLevel": 3}}}, changed_before)
+        async def answer(method: str, _params: dict) -> dict:
+            if method == "LockV2.setAttributes":
+                return {}
+            if polls:
+                polling.set()
+                if answered == "last":
+                    await confirmed.wait()
+                return {**LOCK_V2_GET_STATE, "attributes": {"soundLevel": 1}}
+            if update == "during the readback":
+                _deliver(coordinator, change, changed_at)
+            polls.append(asyncio.create_task(coordinator._async_update_data()))
+            await polling.wait()
+            if answered == "first":
+                await polls[0]
+            return {**LOCK_V2_GET_STATE, "attributes": {"soundLevel": 2}}
+
+        hub.answer = answer
+        await coordinator.async_set_attributes("LockV2-1", {"soundLevel": 2})
+        confirmed.set()
+        await polls[0]
+
+    if update == "before the write":
+        _deliver(coordinator, change, changed_at)
     asyncio.run(scenario())
 
     state = coordinator.get_state("LockV2-1")["state"]
     assert state["attributes"]["soundLevel"] == 1
 
 
-@pytest.mark.parametrize("sent", ["during the readback", "before the readback"])
+@pytest.mark.parametrize(
+    "sent", ["during the readback", "during the readback, undated", "before the readback"]
+)
 def test_a_confirmed_setting_does_not_replace_a_newer_one(sent: str) -> None:
     """Someone else changes a setting while the lock's reply with it is on its way.
 
     Sent during the readback, the MQTT update with that change holds; the other
     setting is shown as confirmed. Sent before it, it is merely late: the lock
-    had the confirmed value after that.
+    had the confirmed value after that. Without a time it can't be shown to be.
     """
     coordinator, hub = _with_hub(_lock(), {"attributes": {"soundLevel": 3, "autoLock": 0}})
 
@@ -1107,6 +1201,8 @@ def test_a_confirmed_setting_does_not_replace_a_newer_one(sent: str) -> None:
         sent_at = datetime.now(UTC) - timedelta(seconds=1)
         if sent == "during the readback":
             sent_at = moments_later()
+        elif sent == "during the readback, undated":
+            sent_at = None
         change = {
             "deviceId": "LockV2-1",
             "event": "LockV2.setAttributes",
@@ -1122,9 +1218,15 @@ def test_a_confirmed_setting_does_not_replace_a_newer_one(sent: str) -> None:
         await coordinator.async_set_attributes("LockV2-1", {"soundLevel": 2, "autoLock": 30})
 
     hub.answer = answer
+    earlier = {"deviceId": "LockV2-1", "event": "LockV2.setAttributes"}
+    _deliver(
+        coordinator,
+        {**earlier, "data": {"attributes": {"soundLevel": 3}}},
+        datetime.now(UTC) - timedelta(seconds=5),
+    )
     asyncio.run(scenario())
 
-    sound_level = 1 if sent == "during the readback" else 2
+    sound_level = 2 if sent == "before the readback" else 1
     state = coordinator.get_state("LockV2-1")["state"]
     assert state["attributes"] == {"soundLevel": sound_level, "autoLock": 30}
 
@@ -1139,13 +1241,15 @@ def _meter(alias: str, model: str) -> tuple:
     return coordinator, meter
 
 
-def test_a_late_mqtt_update_does_not_undo_a_later_one() -> None:
+@pytest.mark.parametrize("late", [2, 30])
+def test_a_late_mqtt_update_does_not_undo_a_later_one(late: int) -> None:
     """Replays WaterMeterController-1's two setting changes in reverse order.
 
     mqtt_set_meter_attributes_2.json turned "close on leak" on 0.7 s after _1.
-    The older update doesn't change that back, but still brings a setting that
-    the newer one didn't report. That in turn holds against an update that is
-    older still. What is not a setting applies as it arrives.
+    The older update comes in over a slower connection. It doesn't change that
+    back, but still brings a setting that the newer one didn't report. That in
+    turn holds against an update that is older still. What is not a setting
+    applies as it arrives.
     """
     first = _capture("WaterMeterController-1/mqtt_set_meter_attributes_1.json")["mqtt_payload"]
     second = _capture("WaterMeterController-1/mqtt_set_meter_attributes_2.json")["mqtt_payload"]
@@ -1155,9 +1259,10 @@ def test_a_late_mqtt_update_does_not_undo_a_later_one() -> None:
     attributes = {**first["data"]["attributes"], "leakPlan": 2}
     oldest = {**first, "data": {"attributes": attributes, "battery": 4}}
 
+    older = now - timedelta(milliseconds=second["time"] - first["time"])
     _deliver(coordinator, second, now)
-    _deliver(coordinator, first, now - timedelta(milliseconds=second["time"] - first["time"]))
-    _deliver(coordinator, oldest, now - timedelta(seconds=2))
+    _deliver(coordinator, first, older, {})
+    _deliver(coordinator, oldest, now - timedelta(seconds=late), {})
 
     state = coordinator.get_state(meter.device_id)["state"]
     assert state["attributes"] == {**second["data"]["attributes"], "leakPlan": 1}
@@ -1166,33 +1271,54 @@ def test_a_late_mqtt_update_does_not_undo_a_later_one() -> None:
 
 
 def test_updates_arriving_in_any_order_leave_the_last_one_sent() -> None:
-    """The one sent last arrives first, then the one sent first, then the other."""
+    """The one sent last arrives first, the other two over a slower connection."""
     payload = _capture("WaterMeterController-1/mqtt_set_meter_attributes_2.json")["mqtt_payload"]
     coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
     now = datetime.now(UTC)
+    slower: MessageTimes = {}
 
-    for seconds, leak_detection in ((3, True), (1, True), (2, False)):
+    for seconds, leak_detection, connection in (
+        (3, True, None),
+        (1, True, slower),
+        (2, False, slower),
+    ):
         attributes = payload["data"]["attributes"]
         close_on = {**attributes["autoCloseValve"], "leakDetection": leak_detection}
         data = {**payload["data"], "attributes": {**attributes, "autoCloseValve": close_on}}
-        _deliver(coordinator, {**payload, "data": data}, now + timedelta(seconds=seconds - 3))
+        sent_at = now + timedelta(seconds=seconds - 3)
+        _deliver(coordinator, {**payload, "data": data}, sent_at, connection)
 
     state = coordinator.get_state(meter.device_id)["state"]
     assert state["attributes"]["autoCloseValve"]["leakDetection"] is True
 
 
-def test_a_setting_still_applies_after_the_hub_clock_was_set_back_unnoticed() -> None:
-    """Nothing has shown that yet, but MQTT updates don't take that long to arrive."""
+@pytest.mark.parametrize("set_back", [1, 5, 3600])
+@pytest.mark.parametrize("arrives_on", [[0], [0, 1], [1, 0]])
+def test_a_setting_still_applies_after_the_hub_clock_was_set_back_unnoticed(
+    set_back: int, arrives_on: list[int]
+) -> None:
+    """Replays WaterMeterController-1's two setting changes in the order they were sent.
+
+    The hub's clock is set back in between, and no reply has shown that yet. But
+    the second one comes after the first on the same connection, so it is the
+    later one. A connection to the hub's other address brings both as well.
+    """
     first = _capture("WaterMeterController-1/mqtt_set_meter_attributes_1.json")["mqtt_payload"]
     second = _capture("WaterMeterController-1/mqtt_set_meter_attributes_2.json")["mqtt_payload"]
     coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
     now = datetime.now(UTC)
+    earlier = now - timedelta(milliseconds=second["time"] - first["time"])
 
-    _deliver(coordinator, first, now + timedelta(seconds=30))
-    _deliver(coordinator, second, now)
+    connections: list[MessageTimes] = [{}, {}]
+
+    for connection in connections:
+        _deliver(coordinator, first, earlier + timedelta(seconds=set_back), connection)
+    for index in arrives_on:
+        _deliver(coordinator, second, now, connections[index])
 
     state = coordinator.get_state(meter.device_id)["state"]
     assert state["attributes"] == second["data"]["attributes"]
+    assert state["attributes"]["autoCloseValve"]["leakDetection"] is True
 
 
 def test_a_late_mqtt_update_does_not_hold_back_a_newer_reply() -> None:
@@ -1204,15 +1330,16 @@ def test_a_late_mqtt_update_does_not_hold_back_a_newer_reply() -> None:
     now = datetime.now(UTC)
     coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
 
-    def report(data: dict, seconds: int) -> None:
+    def report(data: dict, seconds: int, connection: MessageTimes | None = None) -> None:
         payload = {"deviceId": meter.device_id, "event": "WaterMeterController.StatusChange"}
-        _deliver(coordinator, {**payload, "data": data}, now + timedelta(seconds=seconds))
+        sent_at = now + timedelta(seconds=seconds)
+        _deliver(coordinator, {**payload, "data": data}, sent_at, connection)
 
     async def get_state(_device: Device) -> dict:
         report({"attributes": {"leakPlan": 2}}, seconds=-2)
         reported_at = (now - timedelta(seconds=3)).isoformat()
         late = {"attributes": {"leakPlan": 1}, "valve": "open", "reportAt": reported_at}
-        report(late, seconds=-3)
+        report(late, seconds=-3, connection={})
         return {"online": True, "reportAt": now.isoformat(), "state": {"valve": "close"}}
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
@@ -1243,7 +1370,7 @@ def test_a_late_dry_report_does_not_hold_back_a_reply_with_the_leak() -> None:
         return coordinator._state_command_value(state, "state")
 
     async def get_state(_device: Device) -> dict:
-        _deliver(coordinator, dry, now - timedelta(seconds=2))
+        _deliver(coordinator, dry, now - timedelta(seconds=2), {})
         assert shown() == "normal"
         return {**reply, "reportAt": now.isoformat()}
 
@@ -1268,9 +1395,12 @@ def test_a_late_flow_rate_is_not_shown_in_the_unit_set_since(late: str) -> None:
     attributes = report["data"]["attributes"]
     changed = {**attributes, "meterUnit": attributes["meterUnit"] + 1}
 
-    def deliver(event: str, data: dict, seconds: int) -> None:
+    def deliver(
+        event: str, data: dict, seconds: int, connection: MessageTimes | None = None
+    ) -> None:
         payload = {"deviceId": meter.device_id, "event": f"WaterMeterController.{event}"}
-        _deliver(coordinator, {**payload, "data": data}, now + timedelta(seconds=seconds))
+        sent_at = now + timedelta(seconds=seconds)
+        _deliver(coordinator, {**payload, "data": data}, sent_at, connection)
 
     def poll(answer: dict, meanwhile: Callable[[], None]) -> None:
         async def get_state(_device: Device) -> dict:
@@ -1292,17 +1422,17 @@ def test_a_late_flow_rate_is_not_shown_in_the_unit_set_since(late: str) -> None:
         deliver("setAttributes", {"attributes": changed}, 0)
         no_unit = {"meterStepFactor": attributes["meterStepFactor"]}
         attributes = attributes if late == "MQTT report" else no_unit
-        deliver("Report", {**report["data"], "attributes": attributes}, -1)
+        deliver("Report", {**report["data"], "attributes": attributes}, -1, {})
     assert shown() == (changed["meterUnit"], None)
 
     # A reply in the new unit has a rate to show, whatever comes in late during the
     # read. So has a report in it, even one that a newer setting has overtaken.
     old_rate = {**report["data"], "attributes": attributes}
-    poll({**reply, "attributes": changed}, lambda: deliver("Report", old_rate, -2))
+    poll({**reply, "attributes": changed}, lambda: deliver("Report", old_rate, -2, {}))
     assert shown() == (changed["meterUnit"], 29)
     deliver("setAttributes", {"attributes": changed}, 2)
     faster = {**report["data"]["state"], "flowRate": 31}
-    deliver("Report", {**report["data"], "attributes": changed, "state": faster}, 1)
+    deliver("Report", {**report["data"], "attributes": changed, "state": faster}, 1, {})
     assert shown() == (changed["meterUnit"], 31)
 
 
@@ -1339,21 +1469,35 @@ def test_updates_still_apply_after_the_hub_clock_was_set_back(
     assert coordinator._state_command_value(state, "state") == "alert"
 
 
-def test_a_lock_is_still_heard_after_the_hub_clock_was_set_back() -> None:
-    """LockV2-1 is unlocked (mqtt_0037.json) after the hub's clock went back an hour."""
+@pytest.mark.parametrize(("ahead", "noticed"), [(3600, True), (3600, False), (5, False)])
+def test_a_lock_is_still_heard_after_the_hub_clock_was_set_back(
+    ahead: int, noticed: bool
+) -> None:
+    """The lock is unlocked right after that, whether or not a reply showed it by then.
+
+    An event from before the lock was unlocked, late on another connection,
+    still doesn't count.
+    """
     coordinator = make_coordinator()
-    coordinator._hub_clock = make_hub_clock(ahead=3600)
+    coordinator._hub_clock = make_hub_clock(ahead=ahead)
     lock = _lock()
     coordinator._devices[lock.device_id] = lock
     now = datetime.now(UTC)
 
-    locked = {"deviceId": lock.device_id, "event": "LockV2.StatusChange"}
-    _deliver(
-        coordinator, {**locked, "data": {"state": {"lock": "locked"}}}, now + timedelta(hours=1)
-    )
-    asked_at = monotonic()
-    coordinator._hub_clock.note_reply(datetime.now(UTC), asked_at, monotonic())
-    _deliver(coordinator, {**locked, "data": {"state": {"lock": "unlocked"}}}, now)
+    def event(
+        state: str, seconds: float, connection: MessageTimes | None = None
+    ) -> None:
+        payload = {"deviceId": lock.device_id, "event": "LockV2.StatusChange"}
+        data = {"state": {"lock": state}}
+        sent_at = now + timedelta(seconds=seconds)
+        _deliver(coordinator, {**payload, "data": data}, sent_at, connection)
+
+    event("locked", ahead)
+    if noticed:
+        asked_at = monotonic()
+        coordinator._hub_clock.note_reply(datetime.now(UTC), asked_at, monotonic())
+    event("unlocked", 0)
+    event("locked", -1, {})
 
     assert coordinator.get_state(lock.device_id)["state"]["lock"] == "unlocked"
 
@@ -1379,6 +1523,101 @@ def test_a_poll_still_applies_after_the_hub_clock_was_set_back() -> None:
 
     attributes = coordinator.get_state(meter.device_id)["state"]["attributes"]
     assert attributes["autoCloseValve"]["leakDetection"] is True
+
+
+@pytest.mark.parametrize(
+    ("set_back", "minutes"),
+    [
+        ("before the first poll", 50),
+        ("before the leak", 50),
+        ("after the leak", 50),
+        ("after the leak", -10),
+    ],
+)
+def test_an_old_report_does_not_end_a_leak_when_the_hub_clock_is_set(
+    set_back: str, minutes: int
+) -> None:
+    """The hub answers every poll with the last report it saved, from before the leak.
+
+    Simulated with LeakSensor-1's payloads: a dry report (http_after_mqtt_0013.json),
+    then the leak (mqtt_0012.json), and the dry report again. Setting the clock back
+    an hour, which a reply shows, doesn't make that report any newer. Its time can
+    be ``minutes`` ahead of the corrected clock.
+    """
+    alert = _capture("LeakSensor-1/mqtt_0012.json")["mqtt_payload"]
+    dry = _capture("LeakSensor-1/http_after_mqtt_0013.json")
+    now = datetime.now(UTC)
+    coordinator = make_coordinator()
+    coordinator._hub_clock = make_hub_clock(ahead=3600)
+    sensor = make_device(
+        device_id=alert["deviceId"], device_type="LeakSensor", model="YS7903-UC"
+    )
+    coordinator._devices[sensor.device_id] = sensor
+    reported_at = (now + timedelta(minutes=minutes)).isoformat()
+
+    async def get_state(_device: Device) -> dict:
+        return {**dry["response"]["data"], "reportAt": reported_at}
+
+    def shown() -> str:
+        state = coordinator.get_state(sensor.device_id)
+        return coordinator._state_command_value(state, "state")
+
+    def poll() -> None:
+        asyncio.run(refresh_states(coordinator))
+
+    def set_clock_back() -> None:
+        asked_at = monotonic()
+        coordinator._hub_clock.note_reply(datetime.now(UTC), asked_at, monotonic())
+        assert coordinator._hub_clock.changes == 1
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    if set_back != "before the first poll":
+        poll()
+        assert shown() == "normal"
+    if set_back == "after the leak":
+        _deliver(coordinator, alert, now + timedelta(hours=1))
+        poll()
+        assert shown() == "alert"
+        set_clock_back()
+    else:
+        set_clock_back()
+        _deliver(coordinator, alert, now)
+
+    poll()
+    assert shown() == "alert"
+    _deliver(coordinator, dry["mqtt_payload"], now + timedelta(seconds=1))
+    assert shown() == "normal"
+
+
+@pytest.mark.parametrize("since", ["nothing", "MQTT reconnected", "Home Assistant restarted"])
+def test_a_message_sent_again_does_not_look_like_the_hub_clock_was_set_back(
+    since: str,
+) -> None:
+    """Simulated with WaterMeterController-1's two setting changes.
+
+    The hub sends the first one again after the second. That is ignored, and hub
+    times still show that a message on the slower connection is late.
+    """
+    first = _capture("WaterMeterController-1/mqtt_set_meter_attributes_1.json")["mqtt_payload"]
+    second = _capture("WaterMeterController-1/mqtt_set_meter_attributes_2.json")["mqtt_payload"]
+    coordinator, meter = _meter("WaterMeterController-1", "YS5009-UC")
+    now = datetime.now(UTC)
+    messages: MessageTimes = {}
+
+    _deliver(coordinator, first, now - timedelta(seconds=5), messages)
+    if since == "Home Assistant restarted":  # Only which messages it handled is saved.
+        coordinator._hub_clock, messages = make_hub_clock(), {}
+    _deliver(coordinator, second, now, messages)
+    if since == "MQTT reconnected":
+        messages = coordinator._hub_clock.new_connection()
+    _deliver(coordinator, first, now - timedelta(seconds=5), messages)
+    # Nor does one that is too old to count, whether it has arrived before or not.
+    _deliver(coordinator, first, now - timedelta(minutes=31), messages)
+    _deliver(coordinator, first, now - timedelta(seconds=1), {})
+
+    assert coordinator._hub_clock.changes == 0
+    state = coordinator.get_state(meter.device_id)["state"]
+    assert state["attributes"] == second["data"]["attributes"]
 
 
 def test_a_late_reply_does_not_restore_the_flow_after_the_stop_report() -> None:

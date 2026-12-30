@@ -613,20 +613,31 @@ UNLOCK_ALERT = "mqtt_0075.json"
 
 
 def lock_harness():
-    """A LockV2 coordinator fed captured MQTT events with hub send times."""
+    """A LockV2 coordinator fed captured MQTT events with hub send times.
+
+    One with an earlier time than the one before it comes in late, over a
+    connection of its own ({}) to the hub's other address: a single connection
+    delivers a device's events in the order the hub sent them.
+    """
     coordinator = make_coordinator()
     device = make_device(device_id="LockV2-2", device_type="LockV2", model="YS7618-UC")
     coordinator._devices[device.device_id] = device
     coordinator._states[device.device_id] = {"online": True, "state": {"lock": "locked", "door": "closed"}}
     counter = iter(range(10_000))
+    last_ms = 0
 
     def mqtt(filename=None, *, payload=None, hub_ms=None):
+        nonlocal last_ms
         payload = payload or lock_v2_capture("LockV2-2", filename)
         raw = {"deviceId": device.device_id, "event": payload["event"], "msgid": f"n{next(counter)}"}
+        connection = None
         if hub_ms is not None:
             raw["time"] = hub_ms
+            connection = {} if hub_ms < last_ms else None
+            last_ms = hub_ms
         coordinator._on_device_event(
-            DeviceEvent(device_id=device.device_id, event=payload["event"], data=payload["data"], raw=raw)
+            DeviceEvent(device_id=device.device_id, event=payload["event"], data=payload["data"], raw=raw),
+            connection,
         )
 
     return coordinator, device, mqtt
@@ -1166,7 +1177,7 @@ def test_older_poll_keeps_newer_command_readback_and_omitted_setting() -> None:
         async def command(_device, _params):
             return {}
 
-        coordinator._async_get_state_with_retry = get_state
+        coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
         coordinator._async_send_command_with_transport_recovery = command
         poll = asyncio.create_task(coordinator._async_update_data())
         await poll_started.wait()

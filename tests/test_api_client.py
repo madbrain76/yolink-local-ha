@@ -17,6 +17,7 @@ from custom_components.yolocal.api.auth import TokenManager
 from custom_components.yolocal.api.client import (
     ApiError,
     HubClock,
+    MessageTimes,
     YoLinkClient,
     create_session,
     notify_requests,
@@ -194,7 +195,8 @@ def test_hub_clock_gives_the_latest_time_the_replies_allow() -> None:
     assert clock.changes == 1
 
 
-def test_hub_clock_tells_what_was_stamped_after_a_moment(monkeypatch) -> None:
+@pytest.mark.parametrize("shown_by", ["reply", "message"])
+def test_hub_clock_tells_what_was_stamped_after_a_moment(monkeypatch, shown_by: str) -> None:
     """A stamp counts if the hub's clock can only have shown it since then.
 
     The clock is known to within 0.1 s, and set back by a minute later on. What
@@ -214,11 +216,84 @@ def test_hub_clock_tells_what_was_stamped_after_a_moment(monkeypatch) -> None:
     assert since(1, 1.2, now=2)
     assert not since(1, 2.2, now=2)
 
+    if shown_by == "message":
+        for stamped in (2, -58):
+            clock.note_message("device", noon + timedelta(seconds=stamped))
+        assert not since(1, 1.2, now=2)  # By how much is not known yet.
     clock.note_reply(noon + timedelta(seconds=-57), 3, 3)
+    assert clock.changes == 1
     assert not since(1, 1.2, now=4)
     assert not since(5, -54.5, now=6)
     assert since(14, -45.5, now=15)
     assert not since(14, 2.5, now=15)
+
+
+def test_hub_clock_was_set_back_if_a_message_is_older_than_the_one_it_follows() -> None:
+    """MQTT keeps a device's messages in order on a connection, but not between two.
+
+    Whatever shows a change first, a message or a reply, it counts once. How far
+    the clock is off is then not known until the next reply.
+    """
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock = HubClock()
+    now = monotonic()
+    clock.note_reply(noon, now, now)
+    first, second = clock.new_connection(), clock.new_connection()
+
+    def arrives(
+        device: str, seconds: float | None, connection: MessageTimes, *, copy: bool = False
+    ) -> int:
+        hub_time = None if seconds is None else noon + timedelta(seconds=seconds)
+        clock.note_message(device, hub_time, connection, copy=copy)
+        return clock.changes
+
+    assert arrives("meter", 5, first) == 0
+    assert arrives("meter", 10, first) == 0
+    assert arrives("meter", 9, second) == 0  # Overtaken by the one before it.
+    assert arrives("lock", 5, first) == 0  # Another device, on another topic.
+    assert arrives("meter", None, first) == 0
+    assert arrives("meter", 5, first) == 0  # The hub sent it again.
+    assert arrives("meter", 5, clock.new_connection()) == 0
+    assert arrives("meter", 4, first, copy=True) == 0  # From before a restart.
+    assert clock.latest_time_at(now) is not None
+
+    assert arrives("meter", 8, first) == 1  # The clock was set back.
+    assert clock.latest_time_at(now) is None
+    assert not clock.shows_since(noon + timedelta(seconds=8), now)
+    # The other connection brings the same two messages, then the next one.
+    assert arrives("meter", 10, second) == 1
+    assert arrives("meter", 8, second) == 1
+    assert arrives("meter", 8.5, second) == 1
+    assert arrives("lock", 4, first) == 1
+    clock.note_reply(noon - timedelta(seconds=2), now, now)
+    assert clock.changes == 1
+
+    clock.note_reply(noon - timedelta(minutes=1), now, now)
+    assert clock.changes == 2
+    assert arrives("meter", -50, first) == 2
+    # A copy of what the hub sent before that doesn't make the next one look older.
+    assert arrives("meter", 10, first) == 2
+    assert arrives("meter", -45, first) == 2
+    # Nor does it hide that the clock is set back again.
+    assert arrives("meter", 10, first) == 2
+    assert arrives("meter", -46, first) == 3
+    # A new connection brings nothing that was sent before what has arrived already,
+    # the last of which can have been late.
+    assert arrives("meter", -40, first) == 3
+    assert arrives("meter", -42, second) == 3
+    assert arrives("meter", -41, clock.new_connection()) == 4
+
+
+def test_hub_clock_remembers_only_so_many_messages(monkeypatch) -> None:
+    """To recognise copies, but a hub can run for months."""
+    monkeypatch.setattr(client_module, "MESSAGES_KEPT", 3)
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock = HubClock()
+    for seconds in range(5):
+        clock.note_message("meter", noon + timedelta(seconds=seconds))
+    assert [*clock._arrived["meter"]] == [noon + timedelta(seconds=n) for n in (2, 3, 4)]
+    clock.note_message("meter", noon + timedelta(seconds=2))
+    assert clock.changes == 0
 
 
 def test_session_tells_when_a_request_goes_out() -> None:

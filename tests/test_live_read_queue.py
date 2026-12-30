@@ -2723,6 +2723,7 @@ def test_saved_hub_reply_does_not_undo_what_the_valve_sent_after_its_report(
     reported_at = datetime.fromtimestamp(report["time"] / 1000, UTC)
     clock = _pin_clock(monkeypatch, reported_at)
     coordinator = make_coordinator()
+    coordinator._hub_clock = HubClock()  # No reply here shows the time of the capture.
     valve = make_device(
         device_id="WaterMeterController-1", device_type="WaterMeterController", model="YS5009-UC"
     )
