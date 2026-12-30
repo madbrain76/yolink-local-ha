@@ -522,7 +522,8 @@ def test_battery_entity_disappears_after_authoritative_read(monkeypatch) -> None
     asyncio.run(coordinator._async_update_data())
     assert device.device_id not in coordinator._battery_device_ids
 
-    listeners[0]()  # type: ignore[operator]
+    for listener in listeners:
+        listener()  # type: ignore[operator]
     for coro in pending:
         asyncio.run(coro)
     assert removed == [f"{device.device_id}_battery"]

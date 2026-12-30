@@ -19,7 +19,7 @@ from homeassistant.const import (
     UnitOfVolume,
     UnitOfVolumeFlowRate,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -29,6 +29,7 @@ from .coordinator import (
     NO_BATTERY_SENTINEL,
     YoLocalCoordinator,
     device_contact_timestamp,
+    device_signal_strength,
 )
 from .entity import YoLocalEntity, async_setup_device_entities, device_attributes
 from .hub import build_hub_sensors
@@ -263,6 +264,33 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up YoLink sensors from a config entry."""
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    registry = er.async_get(hass)
+    signal_sensors_enabled = False
+
+    @callback
+    def enable_supported_signal_sensors() -> None:
+        """Apply the new hub-wide default to previously disabled signal sensors."""
+        nonlocal signal_sensors_enabled
+        if signal_sensors_enabled or not coordinator.hub_reports_signal_strength:
+            return
+        for row in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if (
+                row.entity_id.startswith("sensor.")
+                and row.unique_id.endswith("_signal_strength")
+                and row.platform == DOMAIN
+                and row.disabled_by == er.RegistryEntryDisabler.INTEGRATION
+            ):
+                registry.async_update_entity(row.entity_id, disabled_by=None)
+        signal_sensors_enabled = True
+
+    if not getattr(entry, "pref_disable_new_entities", False):
+        enable_supported_signal_sensors()
+        if not signal_sensors_enabled:
+            entry.async_on_unload(
+                coordinator.async_add_listener(enable_supported_signal_sensors)
+            )
+
     await async_setup_device_entities(
         hass,
         entry,
@@ -272,9 +300,7 @@ async def async_setup_entry(
         retirable_suffixes=_retirable_sensor_suffixes,
         retire_domain="sensor",
     )
-    coordinator = hass.data[DOMAIN][entry.entry_id]
     # The gateway ID is already displayed as the hub device's serial number.
-    registry = er.async_get(hass)
     gateway_entity_id = registry.async_get_entity_id(
         "sensor", DOMAIN, f"{coordinator.hub_device_id}_gateway_id"
     )
@@ -504,7 +530,6 @@ class YoLocalLastReportedSensor(YoLocalEntity, SensorEntity):
 class YoLocalSignalStrengthSensor(YoLocalEntity, SensorEntity):
     """LoRa signal strength between a YoLink device and the hub."""
 
-    _attr_entity_registry_enabled_default = True
     _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
@@ -517,13 +542,14 @@ class YoLocalSignalStrengthSensor(YoLocalEntity, SensorEntity):
         self._attr_unique_id = f"{device.device_id}_signal_strength"
 
     @property
-    def native_value(self) -> int | None:
+    def entity_registry_enabled_default(self) -> bool:
+        """Enable all signal sensors once the hub supplies a valid reading."""
+        return self.coordinator.hub_reports_signal_strength
+
+    @property
+    def native_value(self) -> int | float | None:
         """Return the signal in dBm. Some hubs send 0, which means not measured."""
-        lora_info = self.device_state.get("loraInfo")
-        signal = lora_info.get("signal") if isinstance(lora_info, dict) else None
-        if not isinstance(signal, (int, float)) or isinstance(signal, bool):
-            return None
-        return signal if signal < 0 else None
+        return device_signal_strength(self.device_state)
 
 
 class YoLocalTemperatureSensor(YoLocalEntity, SensorEntity):

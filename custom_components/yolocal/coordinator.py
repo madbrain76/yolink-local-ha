@@ -148,6 +148,13 @@ def _is_measurement(value: Any) -> bool:
         return False
 
 
+def device_signal_strength(state: dict[str, Any]) -> int | float | None:
+    """Return a valid negative dBm reading from a normalized device state."""
+    info = state.get("loraInfo")
+    signal = info.get("signal") if isinstance(info, dict) else None
+    return signal if _is_measurement(signal) and signal < 0 else None
+
+
 BATTERY_ENTITY_SUFFIX = "_battery"
 NO_BATTERY_SENTINEL = 255
 
@@ -454,6 +461,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._press_events: dict[str, str] = {}
         self._logged_stale_offline_reports: dict[str, str] = {}
         self._hub_gateway_id: str | None = None
+        self._hub_reports_signal_strength = False
         self._registered_hub_metadata: tuple[str | None, str] | None = None
         self._hub_addresses: dict[str, tuple[str, ...]] = {}
         self._hub_listeners: list[Callable[[], None]] = []
@@ -468,6 +476,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def hub_gateway_id(self) -> str | None:
         """The Local Hub's observed gateway/device ID, if unambiguous."""
         return self._hub_gateway_id
+
+    @property
+    def hub_reports_signal_strength(self) -> bool:
+        """One valid signal reading establishes support across this hub."""
+        if not self._hub_reports_signal_strength:
+            self._hub_reports_signal_strength = any(
+                device_signal_strength(state) is not None
+                for state in self._states.values()
+            )
+        return self._hub_reports_signal_strength
 
     @property
     def hub_model(self) -> str:

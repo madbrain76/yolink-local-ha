@@ -353,6 +353,11 @@ def _install_homeassistant_stubs() -> None:
 
     entity_registry = ModuleType("homeassistant.helpers.entity_registry")
 
+    class RegistryEntryDisabler:
+        INTEGRATION = "integration"
+        USER = "user"
+        DEVICE = "device"
+
     class EntityRegistry:
         def __init__(self) -> None:
             self.entities: dict[str, SimpleNamespace] = {}
@@ -373,6 +378,12 @@ def _install_homeassistant_stubs() -> None:
         def async_remove(self, entity_id):
             self.entities.pop(entity_id, None)
 
+        def async_update_entity(self, entity_id, **kwargs):
+            entry = self.entities[entity_id]
+            for name, value in kwargs.items():
+                setattr(entry, name, value)
+            return entry
+
     _entity_registry = EntityRegistry()
 
     def async_get_entity_registry(_hass):
@@ -387,6 +398,7 @@ def _install_homeassistant_stubs() -> None:
 
     entity_registry.async_get = async_get_entity_registry
     entity_registry.async_entries_for_config_entry = async_entries_for_config_entry
+    entity_registry.RegistryEntryDisabler = RegistryEntryDisabler
 
     trigger_helper = ModuleType("homeassistant.helpers.trigger")
     trigger_helper.TriggerActionType = object

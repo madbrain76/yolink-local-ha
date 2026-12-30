@@ -38,9 +38,12 @@ Changes since the [0.5.9 release](https://github.com/madbrain76/yolink-local-ha/
   The inactive endpoint is checked periodically without triggering failover.
 - Rename the integration entry to `Yolink local`, retaining the configured
   hostnames and existing configuration entry, device and entity identifiers.
-- Enable signal-strength sensors by default. Tested on Local Hub firmware
-  `060B` on December 29, 2026. All 110 devices returned valid readings, ranging
-  from −87 to −21 dBm. Existing entity registry settings are preserved.
+- Enable every signal-strength sensor once the Local Hub reports a valid signal
+  reading from any device. On upgrade, automatically enable signal sensors that
+  were disabled by the integration, while respecting user-disabled entities and
+  the integration's setting for enabling newly added entities. Tested on Local
+  Hub firmware `060B` on December 29, 2026. All 110 devices returned valid
+  readings, ranging from −87 to −21 dBm.
 
 ### Reliability and maintenance
 

@@ -72,7 +72,7 @@ This project includes additional entities and diagnostics, not available in the 
   - YS5018-UC alarms instead: `Leak alarm`, `Amount overrun alarm`, `Duration overrun alarm`, `Open reminder alarm`, `Reminder alarm`, `High temperature alarm`, `Low temperature alarm`, `High flow rate alarm`, `Low flow rate alarm`
   - `Leak alarm` is a moisture sensor like the LeakSensor's own, so it also shows on Home Assistant's Security page. The other alarms are diagnostic.
 
-As in the cloud integration, every device also has a `Signal strength` sensor (enabled by default, unknown when the hub sends `0`), and the YS5018-UC a `Temperature` sensor. Tested with Local Hub firmware `060B`, which reported valid signal-strength readings from all 110 devices in the test installation.
+As in the cloud integration, every device also has a `Signal strength` sensor, and the YS5018-UC a `Temperature` sensor. Signal-strength sensors are enabled by default once the hub reports a valid negative dBm reading from any device. Existing signal sensors disabled by the integration are then enabled automatically, while user-disabled sensors retain their settings. A device that reports `0` has an unknown signal reading. Tested with Local Hub firmware `060B`, which reported valid signal-strength readings from all 110 devices in the test installation.
 
 ### Local Hub diagnostics
 

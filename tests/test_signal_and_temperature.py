@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from homeassistant.helpers import entity_registry as er
 from lock_v2_helpers import lock_v2_capture
 from yolink_test_helpers import make_coordinator, make_device
 
 import custom_components.yolocal.coordinator as coordinator_module
 import custom_components.yolocal.sensor as sensor_module
 from custom_components.yolocal.api.mqtt import DeviceEvent
+from custom_components.yolocal.const import DOMAIN
 from custom_components.yolocal.sensor import (
     YoLocalSignalStrengthSensor,
     YoLocalTemperatureSensor,
+    async_setup_entry,
     build_sensor_entities,
 )
 
@@ -84,11 +89,68 @@ def _signal(device_type: str, payload: dict, model: str | None = None):
     return _signal_sensor(_coordinator_with(device, payload), device).native_value
 
 
-def test_signal_strength_is_enabled_by_default() -> None:
-    """New signal-strength entities are enabled automatically."""
-    device = make_device(device_type="LeakSensor")
-    sensor = _signal_sensor(_coordinator_with(device, {"state": {"state": "normal"}}), device)
-    assert sensor._attr_entity_registry_enabled_default is True
+def test_one_signal_report_enables_every_sensor_on_the_hub() -> None:
+    reporter = make_device(device_id="reporter", device_type="LeakSensor")
+    silent = make_device(device_id="silent", device_type="LeakSensor")
+    coordinator = _coordinator_with(reporter, {"loraInfo": {"signal": 0}})
+    coordinator._devices[silent.device_id] = silent
+    sensor = _signal_sensor(coordinator, silent)
+    assert not sensor.entity_registry_enabled_default
+    coordinator._update_device_state(reporter.device_id, {"loraInfo": {"signal": -46}})
+    assert sensor.entity_registry_enabled_default
+    assert sensor.native_value is None
+    assert _signal_sensor(coordinator, reporter).entity_registry_enabled_default
+    coordinator._update_device_state(reporter.device_id, {"loraInfo": {"signal": 0}})
+    assert sensor.entity_registry_enabled_default
+
+
+@pytest.mark.parametrize("initial_signal", [0, -46])
+@pytest.mark.parametrize("disable_new_entities", [False, True])
+def test_enable_integration_disabled_signals_when_hub_reports(
+    monkeypatch, initial_signal, disable_new_entities
+) -> None:
+    reporter = make_device(device_id="reporter", device_type="LeakSensor")
+    silent = make_device(device_id="silent", device_type="LeakSensor")
+    coordinator = _coordinator_with(reporter, {"loraInfo": {"signal": initial_signal}})
+    coordinator._devices[silent.device_id] = silent
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(
+        entry_id="entry",
+        async_on_unload=lambda _callback: None,
+        pref_disable_new_entities=disable_new_entities,
+    )
+    registry = er.async_get(hass)
+    monkeypatch.setattr(registry, "entities", {})
+    disabler = er.RegistryEntryDisabler
+
+    for label, config_entry_id, unique_id, disabled_by in (
+        ("reporter", "entry", "reporter_signal_strength", disabler.INTEGRATION),
+        ("silent", "entry", "silent_signal_strength", disabler.INTEGRATION),
+        ("user", "entry", "user_signal_strength", disabler.USER),
+        ("battery", "entry", "device_battery", disabler.INTEGRATION),
+        ("other", "other-entry", "other_signal_strength", disabler.INTEGRATION),
+    ):
+        entity_id = f"sensor.{label}"
+        registry.entities[entity_id] = SimpleNamespace(
+            entity_id=entity_id,
+            unique_id=unique_id,
+            platform=DOMAIN,
+            config_entry_id=config_entry_id,
+            disabled_by=disabled_by,
+        )
+    asyncio.run(async_setup_entry(hass, entry, lambda _entities: None))
+    if initial_signal == 0 or disable_new_entities:
+        assert registry.entities["sensor.silent"].disabled_by == disabler.INTEGRATION
+
+    coordinator._update_device_state(reporter.device_id, {"loraInfo": {"signal": -46}})
+
+    expected = disabler.INTEGRATION if disable_new_entities else None
+    assert registry.entities["sensor.reporter"].disabled_by == expected
+    assert registry.entities["sensor.silent"].disabled_by == expected
+    assert registry.entities["sensor.user"].disabled_by == disabler.USER
+    assert registry.entities["sensor.battery"].disabled_by == disabler.INTEGRATION
+    assert registry.entities["sensor.other"].disabled_by == disabler.INTEGRATION
 
 
 def test_signal_strength_from_each_payload_shape() -> None:
