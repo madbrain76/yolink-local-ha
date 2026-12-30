@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from time import monotonic
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -24,6 +25,9 @@ HUB_TIME_RESOLUTION = 0.001
 # second: time synchronization adjusts a running clock by at most 500 ppm, and
 # there are two of them.
 CLOCK_DRIFT = 0.001
+# How long after the hub's clock was set, in seconds, MQTT can still deliver what
+# the hub stamped before that.
+CLOCK_SETTLING = 10.0
 
 _request_listener: ContextVar[Callable[[], None] | None] = ContextVar(
     "yolocal_request_listener", default=None
@@ -32,17 +36,39 @@ _request_listener: ContextVar[Callable[[], None] | None] = ContextVar(
 
 @contextmanager
 def notify_requests(listener: Callable[[], None]) -> Iterator[None]:
-    """Call ``listener`` right before each HTTP request sent in this context.
+    """Call ``listener`` as each HTTP request of this context goes out.
 
-    One client call can send several requests, because reads are retried after
-    transport errors. The caller learns when the one that was answered went out,
-    and can stop a request by raising from ``listener``.
+    That is once the client has a token and a connection, right before it writes
+    the request (see ``create_session``). A request that gets no connection
+    never calls it. One client call can send several requests, because reads are
+    retried after transport errors. The caller learns when the one that was
+    answered went out, and can stop a request by raising from ``listener``.
     """
     token = _request_listener.set(listener)
     try:
         yield
     finally:
         _request_listener.reset(token)
+
+
+async def _announce_request(
+    _session: aiohttp.ClientSession, context: SimpleNamespace, _params: object
+) -> None:
+    """Call what the request passed as ``trace_request_ctx``, if anything."""
+    if context.trace_request_ctx is not None:
+        context.trace_request_ctx()
+
+
+def create_session() -> aiohttp.ClientSession:
+    """Create the session for YoLinkClient, which needs to know when requests go out.
+
+    aiohttp can wait for a connection after ``post`` is called. It announces the
+    headers once it has one, right before it writes them. An error raised then
+    ends the request with nothing sent.
+    """
+    trace = aiohttp.TraceConfig()
+    trace.on_request_headers_sent.append(_announce_request)
+    return aiohttp.ClientSession(trace_configs=[trace])
 
 
 class ApiError(Exception):
@@ -75,6 +101,7 @@ class HubClock:
     def __init__(self) -> None:
         """Start without knowing the hub's time."""
         self.changes = 0
+        self._changed_at: float | None = None
         # The least and the most the hub's clock can be ahead of monotonic(), in
         # seconds, and the monotonic() time that was known at.
         self._known: tuple[float, float, float] | None = None
@@ -100,17 +127,38 @@ class HubClock:
                 least, most = max(least, known[0]), min(most, known[1])
             else:
                 self.changes += 1
+                self._changed_at = received_at
         self._known = (least, most, received_at)
 
-    def latest_time_at(self, local_time: float) -> datetime | None:
-        """Return the latest the hub's clock can have shown at a local time.
+    def earliest_time_at(self, local_time: float) -> datetime | None:
+        """Return the earliest time the hub can have stamped at a local time.
 
-        Only what the hub stamped from then on is sure to come after that local
-        time. None while no reply has shown the hub's time.
+        Anything it stamped with an earlier one is sure to be from before that
+        local time. None while no reply has shown the hub's time.
         """
         if (ahead := self._ahead_at(local_time)) is None:
             return None
+        return datetime.fromtimestamp(local_time + ahead[0] - HUB_TIME_RESOLUTION, UTC)
+
+    def latest_time_at(self, local_time: float) -> datetime | None:
+        """Return the latest the hub's clock can have shown at a local time."""
+        if (ahead := self._ahead_at(local_time)) is None:
+            return None
         return datetime.fromtimestamp(local_time + ahead[1], UTC)
+
+    def shows_since(self, hub_time: datetime, local_time: float) -> bool:
+        """Return whether the hub must have stamped something after a local time.
+
+        The stamp must not be before the latest its clock can have shown then,
+        nor after the latest it can show now: that one is from before the clock
+        was set back. Soon after the clock was set, any stamp can be from before
+        that, so none counts. Nor does any while no reply has shown the hub's time.
+        """
+        since, now = self.latest_time_at(local_time), self.latest_time_at(monotonic())
+        if since is None or now is None:
+            return False
+        settled = self._changed_at is None or self._changed_at + CLOCK_SETTLING <= local_time
+        return settled and since <= hub_time <= now
 
 
 class YoLinkClient:
@@ -223,9 +271,14 @@ class YoLinkClient:
                 "Authorization": f"Bearer {token}",
             }
 
-            if (listener := _request_listener.get()) is not None:
-                listener()
             sent_at = monotonic()
+
+            def about_to_send() -> None:
+                nonlocal sent_at
+                if (listener := _request_listener.get()) is not None:
+                    listener()
+                sent_at = monotonic()
+
             # Redirects can replay a non-idempotent device command.
             try:
                 async with self._session.post(
@@ -233,6 +286,7 @@ class YoLinkClient:
                     json=payload,
                     headers=headers,
                     allow_redirects=False,
+                    trace_request_ctx=about_to_send,
                 ) as resp:
                     if 300 <= resp.status < 400:
                         raise ApiError(
@@ -277,7 +331,7 @@ async def create_client(
     Raises:
         AuthenticationError: If credentials are invalid.
     """
-    session = aiohttp.ClientSession()
+    session = create_session()
     try:
         token_manager = TokenManager(
             host,

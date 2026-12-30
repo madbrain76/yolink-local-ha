@@ -5,7 +5,14 @@ Local Hub. It has no Home Assistant dependencies.
 """
 
 from .auth import AuthenticationError, TokenManager
-from .client import ApiError, HubClock, YoLinkClient, create_client, notify_requests
+from .client import (
+    ApiError,
+    HubClock,
+    YoLinkClient,
+    create_client,
+    create_session,
+    notify_requests,
+)
 from .device import Device
 from .mqtt import DeviceEvent, MQTTAuthError, YoLinkMQTTClient
 
@@ -20,5 +27,6 @@ __all__ = [
     "YoLinkClient",
     "YoLinkMQTTClient",
     "create_client",
+    "create_session",
     "notify_requests",
 ]

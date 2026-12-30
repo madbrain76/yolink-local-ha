@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -828,8 +829,15 @@ def _install_runtime_dependency_stubs() -> None:
     aiohttp = ModuleType("aiohttp")
 
     class ClientSession:
+        def __init__(self, *, trace_configs: Iterable[object] = ()) -> None:
+            self.trace_configs = list(trace_configs)
+
         async def close(self) -> None:
             return None
+
+    class TraceConfig:
+        def __init__(self) -> None:
+            self.on_request_headers_sent: list[object] = []
 
     class ClientConnectionError(Exception):
         """Minimal aiohttp connection error stub."""
@@ -837,13 +845,10 @@ def _install_runtime_dependency_stubs() -> None:
     class ClientConnectorError(ClientConnectionError):
         """No connection could be made."""
 
-    class ConnectionTimeoutError(ClientConnectionError, TimeoutError):
-        """Making a connection took too long."""
-
     aiohttp.ClientSession = ClientSession
+    aiohttp.TraceConfig = TraceConfig
     aiohttp.ClientConnectionError = ClientConnectionError
     aiohttp.ClientConnectorError = ClientConnectorError
-    aiohttp.ConnectionTimeoutError = ConnectionTimeoutError
     sys.modules["aiohttp"] = aiohttp
 
     paho = ModuleType("paho")
