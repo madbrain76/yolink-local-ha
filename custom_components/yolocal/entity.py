@@ -18,10 +18,9 @@ from homeassistant.util import dt as dt_util
 from .api import ApiError, Device
 from .const import DOMAIN
 from .coordinator import (
-    STALE_REPORT_AGE,
     YoLocalCoordinator,
     depends_on_model,
-    device_contact_timestamp,
+    device_state_available,
 )
 
 EntityBuilder = Callable[[YoLocalCoordinator, Device], Iterable[Entity]]
@@ -308,23 +307,11 @@ class YoLocalEntity(CoordinatorEntity[YoLocalCoordinator]):
     @property
     def available(self) -> bool:
         """Return True if entity is available."""
-        state = self.device_state
-        if not state.get("online", True):
-            return False
-
-        # Contact is a device report timestamp or a newly received MQTT device
-        # event. A cached getState reply and its envelope timestamp cannot
-        # extend battery-device liveness. The state carries it only once a
-        # payload has arrived. Until then (a live read can wait behind others
-        # after a restart) the coordinator's saved contact decides.
-        last_contact = device_contact_timestamp(state)
-        if last_contact is None:
-            last_contact = self.coordinator.last_contact_at(self._device.device_id)
-        if last_contact is not None:
-            if dt_util.utcnow() - last_contact > STALE_REPORT_AGE:
-                return False
-
-        return True
+        return device_state_available(
+            self.device_state,
+            dt_util.utcnow(),
+            self.coordinator.last_contact_at(self._device.device_id),
+        )
 
 
 def refresh_when_missing(

@@ -12,9 +12,10 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import Device
-from .const import LOCK_V2_DEVICE_TYPE
+from .const import DOMAIN, LOCK_V2_DEVICE_TYPE
 from .coordinator import NO_BATTERY_SENTINEL, YoLocalCoordinator
 from .entity import YoLocalEntity, async_setup_device_entities, refresh_when_missing
+from .hub import build_hub_binary_sensors
 
 DEVICE_TYPE_TO_CLASS = {
     "DoorSensor": BinarySensorDeviceClass.DOOR,
@@ -170,6 +171,8 @@ async def async_setup_entry(
         retirable_suffixes=retirable_alarm_suffixes,
         retire_domain="binary_sensor",
     )
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities(build_hub_binary_sensors(coordinator))
 
 
 class YoLocalBinarySensor(YoLocalEntity, BinarySensorEntity):

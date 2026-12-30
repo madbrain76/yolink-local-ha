@@ -119,7 +119,7 @@ def poll_authoritative_state(coordinator, device, payload) -> None:
     async def _get_state(_device: Device) -> dict[str, object]:
         return dict(payload)
 
-    coordinator._client = SimpleNamespace(get_state=_get_state)
+    coordinator._client = SimpleNamespace(get_state=_get_state, host="127.0.0.1")
     asyncio.run(refresh_states(coordinator))
 
 
@@ -563,7 +563,7 @@ def test_battery_entity_disappears_after_authoritative_read(monkeypatch) -> None
     async def battery_state(_device: Device) -> dict[str, object]:
         return {"online": True, "battery": 3, "state": "open"}
 
-    coordinator._client = SimpleNamespace(get_state=battery_state)
+    coordinator._client = SimpleNamespace(get_state=battery_state, host="127.0.0.1")
     asyncio.run(refresh_states(coordinator))
     assert device.device_id in coordinator._battery_device_ids
 
@@ -590,7 +590,7 @@ def test_battery_entity_disappears_after_authoritative_read(monkeypatch) -> None
     async def bare_state(_device: Device) -> dict[str, object]:
         return {"online": True, "state": "open"}
 
-    coordinator._client = SimpleNamespace(get_state=bare_state)
+    coordinator._client = SimpleNamespace(get_state=bare_state, host="127.0.0.1")
     asyncio.run(refresh_states(coordinator))
     assert device.device_id not in coordinator._battery_device_ids
 
