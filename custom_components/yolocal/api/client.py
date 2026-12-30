@@ -4,16 +4,36 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 import aiohttp
 
 from ..const import API_ENDPOINT
-from .auth import TokenManager
+from .auth import AuthenticationError, TokenManager
 from .device import Device
 
 READ_REQUEST_RETRY_ATTEMPTS = 3
 TRANSPORT_RETRY_DELAY = 1.0
+HUB_PROBE_TIMEOUT = 5.0
+
+
+@dataclass(slots=True)
+class HubHttpStatus:
+    """Observed health of one configured HTTP endpoint."""
+
+    reachable: bool | None = None
+    last_response: datetime | None = None
+    list_latency_ms: float | None = None
+    last_observation: float = 0.0
+
+    def observe(self, reachable: bool, started: float) -> None:
+        """Keep a newer request's health result over a late older one."""
+        if started >= self.last_observation:
+            self.reachable = reachable
+            self.last_observation = started
 
 
 class ApiError(Exception):
@@ -45,6 +65,7 @@ class YoLinkClient:
         self._port = port
         self._token_manager = token_manager
         self._session = session
+        self._http_status = {name: HubHttpStatus() for name in self._hosts}
 
     @property
     def host(self) -> str:
@@ -57,6 +78,22 @@ class YoLinkClient:
     def hosts(self) -> tuple[str, ...]:
         """Return all configured hub hosts."""
         return self._hosts
+
+    def http_status(self, host: str) -> HubHttpStatus:
+        """Return the latest authenticated API observation for an endpoint."""
+        return self._http_status[host]
+
+    async def probe_host(self, host: str) -> None:
+        """Check one endpoint without changing the active host or polling devices."""
+        started = monotonic()
+        try:
+            async with asyncio.timeout(HUB_PROBE_TIMEOUT):
+                await self._request({"method": "Home.getDeviceList"}, host=host)
+        except TimeoutError:
+            self._http_status[host].observe(False, started)
+        except (ApiError, AuthenticationError, aiohttp.ClientError, OSError, ValueError):
+            # The request records reachability independently of the API result.
+            pass
 
     @property
     def base_url(self) -> str:
@@ -124,19 +161,33 @@ class YoLinkClient:
         self,
         payload: dict[str, Any],
         retry_transport: bool = False,
+        *,
+        host: str | None = None,
     ) -> dict[str, Any]:
         """Make an authenticated API request."""
         attempts = READ_REQUEST_RETRY_ATTEMPTS if retry_transport else 1
 
         for attempt in range(1, attempts + 1):
-            token = await self._token_manager.get_token()
-            url = f"{self.base_url}{API_ENDPOINT}"
+            token_started = monotonic()
+            try:
+                token = (
+                    await self._token_manager.get_token_for_host(host)
+                    if host is not None
+                    else await self._token_manager.get_token()
+                )
+            except (AuthenticationError, aiohttp.ClientError, OSError, TimeoutError):
+                self._http_status[host or self.host].observe(False, token_started)
+                raise
+            request_host = host or self.host
+            status = self._http_status[request_host]
+            url = f"http://{request_host}:{self._port}{API_ENDPOINT}"
             headers = {
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {token}",
             }
 
             # Redirects can replay a non-idempotent device command.
+            started = monotonic()
             try:
                 async with self._session.post(
                     url,
@@ -153,12 +204,20 @@ class YoLinkClient:
                     resp.raise_for_status()
                     result = await resp.json()
             except (TimeoutError, aiohttp.ClientConnectionError):
+                status.observe(False, started)
                 if attempt >= attempts:
                     raise
                 self.switch_host()
                 await asyncio.sleep(TRANSPORT_RETRY_DELAY)
                 continue
+            except (ApiError, aiohttp.ClientError, OSError, ValueError):
+                status.observe(False, started)
+                raise
 
+            status.observe(True, started)
+            status.last_response = datetime.now(UTC)
+            if payload["method"] == "Home.getDeviceList" and result.get("code") == "000000":
+                status.list_latency_ms = round((monotonic() - started) * 1000, 1)
             if result.get("code") != "000000":
                 raise ApiError(
                     code=str(result.get("code", "")),

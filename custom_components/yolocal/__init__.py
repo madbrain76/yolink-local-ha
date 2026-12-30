@@ -77,6 +77,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
+    coordinator.async_register_hub_device()
+    entry.async_on_unload(coordinator.async_add_listener(coordinator.async_register_hub_device))
 
     expected_title = hub_entry_title(entry.data)
     update_kwargs = {}

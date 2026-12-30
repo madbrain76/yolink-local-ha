@@ -19,4 +19,4 @@ def configured_hosts(data: Mapping[str, Any]) -> list[str]:
 
 def hub_entry_title(data: Mapping[str, Any]) -> str:
     """Return a config entry title showing the configured hosts."""
-    return f"YoLink Hub ({', '.join(configured_hosts(data))})"
+    return f"Yolink local ({', '.join(configured_hosts(data))})"

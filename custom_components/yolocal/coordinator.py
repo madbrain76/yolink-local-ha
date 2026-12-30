@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
+import socket
 from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -32,6 +34,7 @@ from .api import (
     YoLinkClient,
     YoLinkMQTTClient,
 )
+from .api.client import HubHttpStatus
 from .const import (
     DEVICE_DISCOVERY_INTERVAL,
     DOMAIN,
@@ -118,6 +121,14 @@ def _parse_timestamp(value: Any) -> datetime | None:
     if parsed is not None and parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed
+
+
+def device_state_available(state: dict[str, Any], now: datetime) -> bool:
+    """Use the same liveness rules for device counts and entity availability."""
+    if not state.get("online", True):
+        return False
+    last_contact = device_contact_timestamp(state)
+    return last_contact is None or now - last_contact <= STALE_REPORT_AGE
 
 
 def _thsensor_measurement_timestamp(state: dict[str, Any], key: str) -> datetime | None:
@@ -442,6 +453,191 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Fired SmartRemoter presses: event identity -> hub time of the press.
         self._press_events: dict[str, str] = {}
         self._logged_stale_offline_reports: dict[str, str] = {}
+        self._hub_gateway_id: str | None = None
+        self._registered_hub_metadata: tuple[str | None, str] | None = None
+        self._hub_addresses: dict[str, tuple[str, ...]] = {}
+        self._hub_listeners: list[Callable[[], None]] = []
+        self._last_mqtt_message: datetime | None = None
+
+    @property
+    def hub_device_id(self) -> str:
+        """Stable registry identifier for the configured local hub."""
+        return f"hub:{self._config_entry_id}"
+
+    @property
+    def hub_gateway_id(self) -> str | None:
+        """The Local Hub's observed gateway/device ID, if unambiguous."""
+        return self._hub_gateway_id
+
+    @property
+    def hub_model(self) -> str:
+        """The model identified by the gateway's device ID."""
+        return "YS1606-UC" if self._hub_gateway_id is not None else "Local Hub"
+
+    @property
+    def hub_net_id(self) -> str:
+        """The configured YoLink local network ID."""
+        return self._net_id
+
+    @property
+    def hub_hosts(self) -> tuple[str, ...]:
+        """The configured primary and secondary endpoints."""
+        return self._mqtt_hosts
+
+    @property
+    def hub_active_host(self) -> str:
+        """The endpoint currently selected for ordinary HTTP operations."""
+        return self._client.host
+
+    def hub_http_status(self, host: str) -> HubHttpStatus:
+        """Return the latest API observation for one endpoint."""
+        if hasattr(self._client, "http_status"):
+            return self._client.http_status(host)
+        return HubHttpStatus()
+
+    def hub_ip_addresses(self, host: str) -> tuple[str, ...]:
+        """Return the currently resolved addresses of one configured endpoint."""
+        return self._hub_addresses.get(host, ())
+
+    def hub_mqtt_connected(self, host: str) -> bool:
+        """Return whether the coordinator has a connected MQTT client on this endpoint."""
+        return host in self._mqtt_clients
+
+    @property
+    def hub_last_http_response(self) -> datetime | None:
+        """The most recent authenticated API response from either endpoint."""
+        return max(
+            (
+                status.last_response
+                for host in self.hub_hosts
+                if (status := self.hub_http_status(host)).last_response is not None
+            ),
+            default=None,
+        )
+
+    @property
+    def hub_last_mqtt_message(self) -> datetime | None:
+        """The receipt time of the latest MQTT device message."""
+        return self._last_mqtt_message
+
+    @property
+    def hub_last_communication(self) -> datetime | None:
+        """The latest observed HTTP response or MQTT message."""
+        return max(
+            (
+                seen
+                for seen in (self.hub_last_http_response, self._last_mqtt_message)
+                if seen is not None
+            ),
+            default=None,
+        )
+
+    @property
+    def hub_available_devices(self) -> int:
+        """Count devices using the same availability rule as device entities."""
+        now = dt_util.utcnow()
+        return sum(
+            device_state_available(self.get_state(device_id), now)
+            for device_id in self._devices
+        )
+
+    @property
+    def hub_device_info(self) -> dr.DeviceInfo:
+        """Device registry metadata shared by all hub diagnostics."""
+        return dr.DeviceInfo(
+            identifiers={(DOMAIN, self.hub_device_id)},
+            name="YoLink Local Hub",
+            manufacturer="YoLink",
+            model=self.hub_model,
+            serial_number=self.hub_gateway_id,
+        )
+
+    @callback
+    def async_register_hub_device(self) -> None:
+        """Register the hub and update its identity when confirmed by a report."""
+        registry = dr.async_get(self.hass)
+        identifiers = {(DOMAIN, self.hub_device_id)}
+        candidates = set()
+        for state in self._states.values():
+            info = state.get("loraInfo")
+            gateway_id = info.get("gatewayId") if isinstance(info, dict) else None
+            if isinstance(gateway_id, str) and re.fullmatch(
+                r"[0-9a-fA-F]{6}1606[0-9a-fA-F]{6}", gateway_id
+            ):
+                candidates.add(gateway_id.lower())
+        if len(candidates) == 1:
+            self._hub_gateway_id = next(iter(candidates))
+        elif candidates:
+            # A subnet can have more than one gateway. Don't choose arbitrarily.
+            self._hub_gateway_id = None
+        elif self._registered_hub_metadata is None:
+            # A previous session may have verified the ID already.
+            entry = registry.async_get_device(identifiers=identifiers)
+            serial = getattr(entry, "serial_number", None)
+            if isinstance(serial, str) and re.fullmatch(
+                r"[0-9a-fA-F]{6}1606[0-9a-fA-F]{6}", serial
+            ):
+                self._hub_gateway_id = serial.lower()
+
+        metadata = (self._hub_gateway_id, self.hub_model)
+        if metadata == self._registered_hub_metadata:
+            return
+        hub = registry.async_get_or_create(
+            config_entry_id=self._config_entry_id,
+            identifiers=identifiers,
+            name="YoLink Local Hub",
+            manufacturer="YoLink",
+            model=self.hub_model,
+            serial_number=self._hub_gateway_id,
+        )
+        if self._registered_hub_metadata is None:
+            # Clear links created by the initial hub diagnostics implementation.
+            for entry in dr.async_entries_for_config_entry(
+                registry, self._config_entry_id
+            ):
+                if entry.via_device_id == hub.id:
+                    registry.async_update_device(entry.id, via_device_id=None)
+        self._registered_hub_metadata = metadata
+
+    def async_add_hub_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe to connectivity changes that don't update device states."""
+        self._hub_listeners.append(listener)
+        return lambda: self._hub_listeners.remove(listener)
+
+    def _notify_hub_listeners(self) -> None:
+        """Publish hub-only diagnostics without changing device availability."""
+        if self._shutdown:
+            return
+        for listener in list(self._hub_listeners):
+            try:
+                listener()
+            except Exception:
+                _LOGGER.exception("YoLink hub diagnostic listener failed")
+
+    async def _async_refresh_hub_diagnostics(self) -> None:
+        """Resolve endpoints and check inactive HTTP paths without failover."""
+        if not hasattr(self._client, "probe_host"):
+            return
+
+        async def refresh(host: str) -> None:
+            try:
+                async with asyncio.timeout(5):
+                    addresses = await asyncio.get_running_loop().getaddrinfo(
+                        host, None, type=socket.SOCK_STREAM
+                    )
+                self._hub_addresses[host] = tuple(sorted({row[4][0] for row in addresses}))
+            except (OSError, TimeoutError):
+                self._hub_addresses.pop(host, None)
+            if host != self._client.host:
+                try:
+                    await self._client.probe_host(host)
+                except Exception as err:
+                    _LOGGER.debug(
+                        "Hub diagnostic probe for %s failed: %s", host, type(err).__name__
+                    )
+
+        await asyncio.gather(*(refresh(host) for host in self.hub_hosts))
+        self._notify_hub_listeners()
 
     @property
     def devices(self) -> dict[str, Device]:
@@ -1418,6 +1614,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         try:
             await mqtt_client.connect()
             self._mqtt_clients[host] = mqtt_client
+            self._notify_hub_listeners()
             _LOGGER.info("Connected to YoLink MQTT broker at %s", host)
         except Exception as err:
             if isinstance(err, MQTTAuthError) and hasattr(
@@ -1437,6 +1634,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     @callback
     def _on_device_event(self, event: DeviceEvent) -> None:
         """Handle a device event from MQTT."""
+        self._last_mqtt_message = dt_util.utcnow()
         device_id = event.device_id
         device = self._devices.get(device_id)
         if device is None:
@@ -2199,6 +2397,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 return
             self._mqtt_clients.pop(host)
             self._retired_mqtt_clients.append(current_client)
+            self._notify_hub_listeners()
         if self._reconnect_task and not self._reconnect_task.done():
             self._mqtt_reconnect_wakeup.set()
             return
@@ -2250,6 +2449,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     async def _async_device_discovery_loop(self) -> None:
         """Periodically check for device additions/removals."""
+        await self._async_refresh_hub_diagnostics()
         interval = DEVICE_DISCOVERY_INTERVAL.total_seconds()
         min_spacing = DEVICE_DISCOVERY_MIN_SPACING.total_seconds()
         while not self._shutdown:
@@ -2286,6 +2486,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 _LOGGER.warning(
                     "Unexpected error in YoLink device discovery", exc_info=True
                 )
+            await self._async_refresh_hub_diagnostics()
 
     async def _async_state_refresh_loop(self) -> None:
         """Periodically poll getState independent of HA coordinator scheduling."""
@@ -2494,7 +2695,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if len(normalized_identifiers) != 1:
                 continue
             domain, device_id = next(iter(normalized_identifiers))
-            if domain != DOMAIN or device_id in active_device_ids:
+            if (
+                domain != DOMAIN
+                or device_id == self.hub_device_id
+                or device_id in active_device_ids
+            ):
                 continue
             self._remove_entity_registry_entries(device_id)
             registry.async_remove_device(entry.id)
