@@ -72,7 +72,27 @@ This project includes additional entities and diagnostics, not available in the 
   - YS5018-UC alarms instead: `Leak alarm`, `Amount overrun alarm`, `Duration overrun alarm`, `Open reminder alarm`, `Reminder alarm`, `High temperature alarm`, `Low temperature alarm`, `High flow rate alarm`, `Low flow rate alarm`
   - `Leak alarm` is a moisture sensor like the LeakSensor's own, so it also shows on Home Assistant's Security page. The other alarms are diagnostic.
 
-As in the cloud integration, every device also has a `Signal strength` sensor (disabled by default, unknown when the hub sends `0`), and the YS5018-UC a `Temperature` sensor.
+As in the cloud integration, every device also has a `Signal strength` sensor (enabled by default, unknown when the hub sends `0`), and the YS5018-UC a `Temperature` sensor. Tested with Local Hub firmware `060B`, which reported valid signal-strength readings from all 110 devices in the test installation.
+
+### Local Hub diagnostics
+
+Each integration entry has a **YoLink Local Hub** diagnostic device in Home
+Assistant. When a single YS1606 gateway ID is
+reported in device `loraInfo.gatewayId`, it is shown as the hub's
+device-registry serial number. The identity stays unknown if the hub has
+not reported one or multiple Local Hub IDs are observed. The device ID is
+not an independent reading of the printed serial label.
+
+The hub exposes its network ID, configured primary and optional secondary host
+and resolved IP addresses, the active HTTP endpoint, and independent HTTP and
+MQTT connectivity for each endpoint. It also exposes registered, available
+and unavailable device counts, the last HTTP response and MQTT message, their
+most recent time, and each endpoint's response time for the device-list query.
+The inactive HTTP endpoint is checked using the read-only device-list request
+during discovery, without switching the active connection. These are
+configured endpoint diagnostics; the integration does not assume which
+interface is Ethernet or Wi-Fi. Hub firmware, MAC addresses and uptime are
+not exposed by the verified Local Hub API responses.
 
 Diagnostics entities listed as "bug" are being returned from the Yolink local API in JSON responses, but not actually applicable to the specific models. This integration merely exposes them. The values are bogus, and should be ignored.
 This bug would be best fixed by Yolink in their local API implementation, rather than manually blacklisted in this project.

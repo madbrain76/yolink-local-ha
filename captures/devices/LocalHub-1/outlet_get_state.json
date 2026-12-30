@@ -1,0 +1,29 @@
+{
+  "capture_kind": "get_state",
+  "captured_at": "2026-12-29T06:35:23.971809+00:00",
+  "device_id": "Outlet-Hub-1",
+  "display_type": "Outlet",
+  "raw_type": "Outlet",
+  "request": {
+    "method": "Outlet.getState",
+    "targetDevice": "Outlet-Hub-1",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "loraInfo": {
+        "devNetType": "C",
+        "gatewayId": "0000001606000001",
+        "gateways": 1,
+        "location": "REDACTED",
+        "signal": -34
+      },
+      "state": "open"
+    },
+    "desc": "Success",
+    "method": "Outlet.getState",
+    "msgid": 1798526123970,
+    "time": 1798526123970
+  }
+}

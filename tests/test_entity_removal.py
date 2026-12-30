@@ -106,7 +106,8 @@ def test_sensor_setup_with_empty_inventory_does_not_clear_statistics() -> None:
 
     asyncio.run(async_setup_sensor_entry(hass, entry, added.extend))
 
-    assert not added
+    assert added
+    assert all(not isinstance(entity, YoLocalEntity) for entity in added)
     assert not recorder.cleared
 
 
@@ -143,7 +144,7 @@ def test_sensor_setup_clears_statistics_for_all_retired_battery_rows() -> None:
             return {"online": True, "state": "open"}
         return {"online": True, "state": {"battery": 4, "temperature": 20.5}}
 
-    coordinator._client = SimpleNamespace(get_state=get_state)
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     asyncio.run(refresh_states(coordinator))
     asyncio.run(async_setup_sensor_entry(hass, entry, lambda _entities: None))
 
@@ -151,6 +152,28 @@ def test_sensor_setup_clears_statistics_for_all_retired_battery_rows() -> None:
     assert all(entity_id not in registry.entities for entity_id in retired)
     assert "sensor.battery_device_battery" in registry.entities
     assert recorder.cleared == [retired]
+
+
+def test_sensor_setup_removes_redundant_hub_gateway_id() -> None:
+    coordinator = make_coordinator()
+    hass = coordinator.hass
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda _cb: None)
+    registry = er.async_get(hass)
+    entity_id = "sensor.renamed_gateway_id"
+    unique_id = f"{coordinator.hub_device_id}_gateway_id"
+    registry.entities[entity_id] = SimpleNamespace(
+        entity_id=entity_id,
+        unique_id=unique_id,
+        platform=DOMAIN,
+        config_entry_id="entry",
+    )
+    added = []
+
+    asyncio.run(async_setup_sensor_entry(hass, entry, added.extend))
+
+    assert entity_id not in registry.entities
+    assert all(entity.unique_id != unique_id for entity in added)
 
 
 def test_retired_battery_row_also_clears_statistics() -> None:

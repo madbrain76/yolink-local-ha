@@ -20,16 +20,18 @@ from homeassistant.const import (
     UnitOfVolumeFlowRate,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import LOCK_V2_DEVICE_TYPE
+from .const import DOMAIN, LOCK_V2_DEVICE_TYPE
 from .coordinator import (
     NO_BATTERY_SENTINEL,
     YoLocalCoordinator,
     device_contact_timestamp,
 )
 from .entity import YoLocalEntity, async_setup_device_entities, device_attributes
+from .hub import build_hub_sensors
 
 METER_STEP_FACTOR_SCALE = 100_000
 # WaterMeterController models whose meterStepFactor is steps per meterUnit, so a
@@ -276,6 +278,15 @@ async def async_setup_entry(
         retire_domain="sensor",
         retire_ready=_battery_support_settled,
     )
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    # The gateway ID is already displayed as the hub device's serial number.
+    registry = er.async_get(hass)
+    gateway_entity_id = registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{coordinator.hub_device_id}_gateway_id"
+    )
+    if gateway_entity_id is not None:
+        registry.async_remove(gateway_entity_id)
+    async_add_entities(build_hub_sensors(coordinator))
 
 
 def _retirable_sensor_suffixes(device) -> tuple[str, ...]:
@@ -497,12 +508,9 @@ class YoLocalLastReportedSensor(YoLocalEntity, SensorEntity):
 
 
 class YoLocalSignalStrengthSensor(YoLocalEntity, SensorEntity):
-    """LoRa signal strength between a YoLink device and the hub.
+    """LoRa signal strength between a YoLink device and the hub."""
 
-    Disabled by default: it changes with most reports, and some hubs only send 0.
-    """
-
-    _attr_entity_registry_enabled_default = False
+    _attr_entity_registry_enabled_default = True
     _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT

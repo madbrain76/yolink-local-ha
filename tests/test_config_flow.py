@@ -56,7 +56,7 @@ def test_config_flow_entry_title_lists_configured_hosts(monkeypatch) -> None:
         )
     )
 
-    assert result["title"] == "YoLink Hub (primary.local, secondary.local)"
+    assert result["title"] == "Yolink local (primary.local, secondary.local)"
 
 
 def test_setup_entry_updates_stale_title_with_secondary_host(monkeypatch) -> None:
@@ -66,6 +66,12 @@ def test_setup_entry_updates_stale_title_with_secondary_host(monkeypatch) -> Non
     class FakeCoordinator:
         async def async_config_entry_first_refresh(self) -> None:
             return None
+
+        def async_register_hub_device(self) -> None:
+            pass
+
+        def async_add_listener(self, _listener):
+            return lambda: None
 
     async def fake_create_coordinator(**_kwargs):
         return FakeCoordinator()
@@ -87,6 +93,7 @@ def test_setup_entry_updates_stale_title_with_secondary_host(monkeypatch) -> Non
     entry = SimpleNamespace(
         entry_id="entry",
         title="YoLink Hub (primary.local)",
+        async_on_unload=lambda _callback: None,
         data={
             "hub_ip": "primary.local",
             "secondary_hub_ip": "secondary.local",
@@ -100,7 +107,7 @@ def test_setup_entry_updates_stale_title_with_secondary_host(monkeypatch) -> Non
     assert asyncio.run(yolocal_module.async_setup_entry(hass, entry)) is True
     assert entry_updates == [
         {
-            "title": "YoLink Hub (primary.local, secondary.local)",
+            "title": "Yolink local (primary.local, secondary.local)",
             "options": {},
         }
     ]
@@ -139,7 +146,7 @@ def test_reconfigure_updates_hub_hosts(monkeypatch) -> None:
 
     assert result["type"] == "abort"
     assert result["reason"] == "reconfigure_successful"
-    assert result["title"] == "YoLink Hub (new-primary.local, secondary.local)"
+    assert result["title"] == "Yolink local (new-primary.local, secondary.local)"
     assert result["data"]["hub_ip"] == "new-primary.local"
     assert result["data"]["secondary_hub_ip"] == "secondary.local"
     assert result["data"]["client_id"] == "new-client"
@@ -190,7 +197,7 @@ def test_reconfigure_removes_empty_secondary_host(monkeypatch) -> None:
     )
 
     assert result["data"]["hub_ip"] == "primary.local"
-    assert result["title"] == "YoLink Hub (primary.local)"
+    assert result["title"] == "Yolink local (primary.local)"
     assert result["options"] == {}
     assert "secondary_hub_ip" not in result["data"]
     assert [call["hosts"] for call in calls] == [["primary.local"]]

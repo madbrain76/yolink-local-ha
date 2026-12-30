@@ -84,11 +84,11 @@ def _signal(device_type: str, payload: dict, model: str | None = None):
     return _signal_sensor(_coordinator_with(device, payload), device).native_value
 
 
-def test_signal_strength_is_disabled_by_default() -> None:
-    """It changes with most reports, so it is opt-in."""
+def test_signal_strength_is_enabled_by_default() -> None:
+    """New signal-strength entities are enabled automatically."""
     device = make_device(device_type="LeakSensor")
     sensor = _signal_sensor(_coordinator_with(device, {"state": {"state": "normal"}}), device)
-    assert sensor._attr_entity_registry_enabled_default is False
+    assert sensor._attr_entity_registry_enabled_default is True
 
 
 def test_signal_strength_from_each_payload_shape() -> None:

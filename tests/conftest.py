@@ -299,7 +299,8 @@ def _install_homeassistant_stubs() -> None:
         name: str
         manufacturer: str
         model: str
-        serial_number: str
+        serial_number: str | None = None
+        via_device: tuple[str, str] | None = None
 
     class DeviceRegistry:
         def __init__(self) -> None:
@@ -308,11 +309,30 @@ def _install_homeassistant_stubs() -> None:
         def async_get_device(self, identifiers=None, **_kwargs):
             return self.devices.get(frozenset(identifiers or set()))
 
+        def async_get_or_create(self, *, config_entry_id, identifiers, **kwargs):
+            key = frozenset(identifiers)
+            entry = self.devices.get(key)
+            if entry is None:
+                entry = SimpleNamespace(
+                    id=str(len(self.devices) + 1), identifiers=set(identifiers),
+                    config_entry_id=config_entry_id, via_device_id=None,
+                )
+                self.devices[key] = entry
+            for name, value in kwargs.items():
+                setattr(entry, name, value)
+            return entry
+
         def async_get(self, device_id):
             for entry in self.devices.values():
                 if entry.id == device_id:
                     return entry
             return None
+
+        def async_update_device(self, device_id, **kwargs):
+            entry = self.async_get(device_id)
+            for name, value in kwargs.items():
+                setattr(entry, name, value)
+            return entry
 
         def async_remove_device(self, device_id):
             for identifiers, entry in list(self.devices.items()):
@@ -461,6 +481,7 @@ def _install_homeassistant_stubs() -> None:
             return None
 
     class BinarySensorDeviceClass:
+        CONNECTIVITY = "connectivity"
         DOOR = "door"
         MOISTURE = "moisture"
         MOTION = "motion"
@@ -839,7 +860,10 @@ def _install_runtime_dependency_stubs() -> None:
         def __init__(self) -> None:
             self.on_request_headers_sent: list[object] = []
 
-    class ClientConnectionError(Exception):
+    class ClientError(Exception):
+        """Minimal aiohttp error stub."""
+
+    class ClientConnectionError(ClientError):
         """Minimal aiohttp connection error stub."""
 
     class ClientConnectorError(ClientConnectionError):
@@ -847,6 +871,7 @@ def _install_runtime_dependency_stubs() -> None:
 
     aiohttp.ClientSession = ClientSession
     aiohttp.TraceConfig = TraceConfig
+    aiohttp.ClientError = ClientError
     aiohttp.ClientConnectionError = ClientConnectionError
     aiohttp.ClientConnectorError = ClientConnectorError
     sys.modules["aiohttp"] = aiohttp
