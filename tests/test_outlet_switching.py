@@ -1183,6 +1183,23 @@ def test_outlet_is_read_when_the_command_may_have_worked(ending: str) -> None:
     asyncio.run(run())
 
 
+def test_outlet_is_read_when_only_the_resend_was_refused() -> None:
+    """The hub never answered the first ON, so that one may still have worked."""
+
+    async def run() -> None:
+        rig = Rig()
+        rig.script = [TimeoutError(), REJECTED]
+        with pytest.raises(ApiError):
+            await rig.entity.async_turn_on()
+        assert rig.calls == ["open", "read", "open"]
+        rig.read_state = "open"
+        await asyncio.sleep(0.08)
+        assert rig.calls == ["open", "read", "open", "read"]
+        assert rig.entity.is_on is True
+
+    asyncio.run(run())
+
+
 def test_no_read_after_a_command_that_was_never_sent() -> None:
     """Without a connection to the hub, ON can't have changed anything."""
 

@@ -333,7 +333,8 @@ class _CommandEvidence:
     been set since the attempt, when that clock was ``sent_on``.
 
     ``hub_time`` and ``clock`` say when the hub answered the attempt, as in
-    ``_ReadTicket``.
+    ``_ReadTicket``. ``unanswered`` counts the attempts that went out and got no
+    reply from the hub: the device may have carried those out.
     """
 
     params: dict[str, Any]
@@ -348,6 +349,7 @@ class _CommandEvidence:
     differed: bool = False
     hub_time: datetime | None = None
     clock: int = 0
+    unanswered: int = 0
 
 
 # The path of one reported value, such as ("power",) or ("attributes", "autoLock").
@@ -2073,9 +2075,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 and not self._state_matches_command(cached, params)
             )
             first_sent = first_sent or evidence.after
+            evidence.unanswered += 1
 
         def replied(hub_time: datetime | None) -> None:
             evidence.hub_time, evidence.clock = hub_time, self._hub_clock.changes
+            evidence.unanswered -= 1
 
         for attempt in range(1, attempts + 1):
             try:
@@ -4048,11 +4052,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             result = await self._async_send_command_with_transport_recovery(
                 device, params, evidence
             )
-        except (ApiError, HomeAssistantError):
-            # Refused or dropped: only a read that this command postponed is due.
-            raise
         except BaseException:
-            if evidence.after is not None:  # Otherwise it was never sent.
+            # If it was refused or never sent, only a read that it postponed is due.
+            if evidence.unanswered:
                 self._reads_due.add(device_id)
             raise
         else:
