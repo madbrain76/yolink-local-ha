@@ -438,10 +438,12 @@ def _install_homeassistant_stubs() -> None:
         BATTERY = "battery"
         ENERGY = "energy"
         POWER = "power"
+        VOLUME_FLOW_RATE = "volume_flow_rate"
         TIMESTAMP = "timestamp"
         TEMPERATURE = "temperature"
         HUMIDITY = "humidity"
         WATER = "water"
+        SIGNAL_STRENGTH = "signal_strength"
 
     class SensorStateClass:
         MEASUREMENT = "measurement"
@@ -592,6 +594,7 @@ def _install_homeassistant_stubs() -> None:
 
     const = ModuleType("homeassistant.const")
     const.PERCENTAGE = "%"
+    const.SIGNAL_STRENGTH_DECIBELS_MILLIWATT = "dBm"
     const.CONF_DEVICE_ID = "device_id"
     const.CONF_DOMAIN = "domain"
     const.CONF_PLATFORM = "platform"
@@ -609,6 +612,9 @@ def _install_homeassistant_stubs() -> None:
     class UnitOfPower:
         WATT = "W"
 
+    class UnitOfVolumeFlowRate:
+        LITERS_PER_MINUTE = "L/min"
+
     class UnitOfVolume:
         LITERS = "L"
 
@@ -616,6 +622,7 @@ def _install_homeassistant_stubs() -> None:
     const.UnitOfEnergy = UnitOfEnergy
     const.UnitOfPower = UnitOfPower
     const.UnitOfVolume = UnitOfVolume
+    const.UnitOfVolumeFlowRate = UnitOfVolumeFlowRate
 
     homeassistant.core = core
     homeassistant.config_entries = config_entries
