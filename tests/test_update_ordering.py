@@ -37,6 +37,7 @@ from custom_components.yolocal.api.client import (
     HubClock,
     MqttConnection,
     YoLinkClient,
+    _reply_listener,
 )
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
@@ -1776,6 +1777,8 @@ class _Timeline:
         self.coordinator._hub_clock = self.clock = HubClock()
         self._lock = make_device(device_id="LockV2-2", device_type="LockV2", model="YS7618-UC")
         self.coordinator._devices[self._lock.device_id] = self._lock
+        self._outlet = make_device(device_id="Outlet-1", device_type="Outlet", model="YS6614-UC")
+        self.coordinator._devices[self._outlet.device_id] = self._outlet
 
     def at(self, seconds: float) -> _Timeline:
         self._now = seconds
@@ -1787,11 +1790,19 @@ class _Timeline:
         stamped = self._began + timedelta(seconds=self._now - took + self.ahead)
         self.clock.note_reply(stamped, now - took, now)
 
+    def answers(self, *, clock_known: bool = True) -> None:
+        """Stamp the reply to a request now, and pass that on as YoLinkClient does."""
+        self.reply()
+        stamped = self._began + timedelta(seconds=self._now + self.ahead)
+        _reply_listener.get()(stamped if clock_known else None)
+
     def sends(self, message: str) -> tuple[dict, datetime]:
         """Return a message with the time that the hub stamps it with now."""
         payload = {
             "locked": lambda: lock_v2_capture("LockV2-2", "mqtt_0071.json"),
             "unlocked": lambda: lock_v2_capture("LockV2-2", "mqtt_0075.json"),
+            "off": lambda: _capture("Outlet-1/mqtt_0030.json")["mqtt_payload"],
+            "on": lambda: _capture("Outlet-1/mqtt_0031.json")["mqtt_payload"],
         }.get(message, lambda: _capture(f"WaterMeterController-1/{message}.json")["mqtt_payload"])
         return payload(), self._began + timedelta(seconds=self._now + self.ahead)
 
@@ -1804,6 +1815,10 @@ class _Timeline:
     @property
     def lock(self) -> str:
         return self.coordinator.get_state(self._lock.device_id)["state"]["lock"]
+
+    @property
+    def outlet(self) -> str:
+        return self.coordinator.get_state(self._outlet.device_id)["state"]["state"]
 
     @property
     def attributes(self) -> dict:
@@ -1848,6 +1863,128 @@ def test_a_message_delayed_since_the_hub_clock_was_set_does_not_undo_a_later_one
     assert hub.clock.changes == 1
     hub.at(7).reply()
     assert hub.clock.changes == 1
+
+
+@pytest.mark.parametrize("set_back", [2.5, 5, 60, 3600])
+@pytest.mark.parametrize("noticed", ["before the reconnect", "after it", "by MQTT"])
+def test_an_outlet_report_delayed_since_the_hub_clock_was_set_does_not_undo_a_later_one(
+    monkeypatch, noticed: str, set_back: float
+) -> None:
+    """As above, for an outlet that was off until it was switched on by hand."""
+    hub = _Timeline(monkeypatch, ahead=set_back)
+    hub.at(0).reply()
+    slower = hub.clock.new_connection()
+    messages = [hub.at(1).sends("on")]
+    hub.at(2).ahead = 0
+    if noticed == "before the reconnect":
+        hub.at(2.5).reply()
+    messages.append(hub.at(4).sends("off"))
+    faster = hub.at(4.5).clock.new_connection()
+    messages.append(hub.at(5).sends("on"))
+    hub.brings(faster, messages[-1])
+    if noticed == "after it":
+        hub.at(5.5).reply()
+
+    hub.at(6).brings(slower, *messages)
+    assert hub.outlet == "open"
+    assert hub.clock.changes == 1
+
+    hub.at(7).brings(slower, hub.sends("off"))
+    assert hub.outlet == "closed"
+
+
+@pytest.mark.parametrize("set_back", [5, 60])
+@pytest.mark.parametrize("event", ["StatusChange", "setState"])
+@pytest.mark.parametrize("read_at", [1.5, 4])
+@pytest.mark.parametrize("clock_known", [True, False])
+def test_an_outlet_report_from_before_the_hub_clock_was_set_does_not_undo_a_read(
+    monkeypatch, clock_known: bool, read_at: float, event: str, set_back: int
+) -> None:
+    """The outlet itself answered the read, before or after that change, but later."""
+    hub = _Timeline(monkeypatch, ahead=set_back)
+    hub.at(0).reply()
+    slower = hub.clock.new_connection()
+    payload, sent_at = hub.at(1).sends("off")
+    late = {**payload, "event": f"Outlet.{event}"}, sent_at
+
+    async def get_state(_device: Device) -> dict:
+        hub.answers(clock_known=clock_known)
+        return {"online": True, "state": {"state": "open"}}
+
+    def read() -> None:
+        hub.coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+        hub.coordinator._devices = {"Outlet-1": hub._outlet}
+        asyncio.run(refresh_states(hub.coordinator))
+
+    if read_at < 2:
+        hub.at(read_at)
+        read()
+    hub.at(2).ahead = 0
+    hub.at(3).reply()
+    if read_at > 3:
+        hub.at(read_at)
+        read()
+    hub.at(5).brings(slower, late)
+    assert hub.outlet == "open"
+
+    hub.at(6.5).brings(slower, hub.sends("off"))
+    assert hub.outlet == "closed"
+
+
+def test_an_outlet_report_made_during_a_read_that_shows_the_hub_clock_was_set_counts(
+    monkeypatch,
+) -> None:
+    """The outlet is switched off by hand after it answered, before that reply is in."""
+    hub = _Timeline(monkeypatch, ahead=1)
+    hub.at(0).reply()
+    connection = hub.clock.new_connection()
+
+    async def get_state(_device: Device) -> dict:
+        hub.at(2.1).brings(connection, hub.sends("off"))
+        assert hub.clock.changes == 0
+        hub.at(2.2).answers()
+        assert hub.clock.changes == 1
+        return {"online": True, "state": {"state": "open"}}
+
+    hub.coordinator._devices = {"Outlet-1": hub._outlet}
+    hub.at(2).ahead = 0
+    hub.coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    asyncio.run(refresh_states(hub.coordinator))
+
+    assert hub.outlet == "closed"
+
+
+@pytest.mark.parametrize("set_back", [5, 60])
+def test_an_outlet_answer_is_ordered_against_messages_since_the_hub_clock_was_set(
+    monkeypatch, set_back: int
+) -> None:
+    """The reply to a command shows it on, and the slower connection has yet to show that change.
+
+    What the outlet reported before it is older. It is newer if it can be from after
+    the answer, like the report that it was switched off by hand.
+    """
+    hub = _Timeline(monkeypatch, ahead=set_back)
+    hub.at(0).reply()
+    slower = hub.clock.new_connection()
+
+    async def set_state(_device: Device, params: dict) -> dict:
+        hub.answers()
+        return params
+
+    late = hub.at(1).sends("off")
+    hub.at(2).ahead = 0
+    hub.at(3).reply()
+    hub.at(4).coordinator._client = SimpleNamespace(set_state=set_state, host="127.0.0.1")
+    on = {"state": "open"}
+    asyncio.run(hub.coordinator.async_send_command("Outlet-1", on, read_delay=3))
+    for read in hub.coordinator.hass._scheduled_coroutines:
+        read.close()
+    assert hub.outlet == "open"
+
+    hub.at(5).brings(slower, late)
+    assert hub.outlet == "open"
+    hub.at(6.5).brings(slower, hub.sends("off"))
+    assert hub.outlet == "closed"
 
 
 @pytest.mark.parametrize("set_back", [2, 60])

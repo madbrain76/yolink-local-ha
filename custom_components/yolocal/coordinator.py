@@ -353,6 +353,7 @@ class _CommandEvidence:
 
     ``hub_time`` and ``clock`` say when the hub answered the attempt, as in
     ``_ReadTicket``, and ``answered`` whether that said what the device answered.
+    ``shown`` is set once that answer is in the cache, usually from its MQTT event.
     ``unanswered`` counts the attempts that went out and got no reply from the hub:
     the device may have carried those out.
     """
@@ -371,6 +372,7 @@ class _CommandEvidence:
     hub_time: datetime | None = None
     clock: int = 0
     answered: bool = False
+    shown: bool = False
     unanswered: int = 0
 
 
@@ -1662,7 +1664,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         return since > timedelta(0)
             elif _sent_later(report, ticket):
                 return True
-            elif self._outlet_read_is_later(ticket, report):
+            elif report.clock == ticket.clock and self._outlet_read_is_later(ticket, report):
                 return False
             return report.sequence > ticket.sequence
 
@@ -2052,6 +2054,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             dict.fromkeys(brought, report)
         )
         self._note_availability(device_id, payload.get("online") is not False, sequence)
+        for evidence in self._command_evidence.get(device_id, ()) if answer else ():
+            if evidence.alone and self._state_matches_command(payload, evidence.params):
+                evidence.shown = True
 
     def _note_command_evidence(
         self,
@@ -2173,6 +2178,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         self._check_ticket(ticket)
         ticket.sent_at = monotonic()
+        ticket.hub_time, ticket.clock = None, self._hub_clock.changes
         ticket.sequence = next(self._send_order)
         ticket.first_sequence = ticket.first_sequence or ticket.sequence
 
@@ -2284,7 +2290,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
 
         def replied(hub_time: datetime | None) -> None:
-            ticket.hub_time, ticket.clock = hub_time, self._hub_clock.changes
+            if hub_time is not None:
+                ticket.hub_time, ticket.clock = hub_time, self._hub_clock.changes
 
         for attempt in range(1, attempts + 1):
             try:
@@ -2355,8 +2362,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 raise _CommandDroppedError(f"{device.name} already shows the change")
             evidence.after = next(self._send_order)
             evidence.sent_at = monotonic()
-            evidence.confirmed = evidence.carried_out = False
-            evidence.sent_on = self._hub_clock.changes
+            evidence.confirmed = evidence.carried_out = evidence.shown = False
+            evidence.sent_on = evidence.clock = self._hub_clock.changes
+            evidence.hub_time = None
             others = [
                 other
                 for other in self._command_evidence.get(device_id, ())
@@ -2377,7 +2385,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             evidence.unanswered += 1
 
         def replied(hub_time: datetime | None) -> None:
-            evidence.hub_time, evidence.clock = hub_time, self._hub_clock.changes
+            if hub_time is not None:
+                evidence.hub_time, evidence.clock = hub_time, self._hub_clock.changes
             evidence.unanswered -= 1
 
         for attempt in range(1, attempts + 1):
@@ -2436,11 +2445,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 key: self._state_command_value(reply, key) for key in evidence.params
             }
         }
-        clock, hub_time = evidence.clock, evidence.hub_time
-        if hub_time is None:
-            clock = self._hub_clock.changes
-            hub_time = self._hub_clock.earliest_time_at(evidence.sent_at)
-        sent = None if hub_time is None else MessageTime(clock, hub_time, clock)
+        hub_time = evidence.hub_time or self._earliest_answer(evidence)
+        sent = hub_time and MessageTime(evidence.clock, hub_time, evidence.clock)
         sequence = evidence.after
         report = self._field_reports.get(device_id, {}).get(("state",))
         if report is not None and report.sequence > sequence:
@@ -2466,16 +2472,25 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # arrive after this and then no longer count.
         self._note_command_evidence(device_id, answer, sent=sent, answer=True)
 
-    def _answer_is_outdated(self, device_id: str, evidence: _CommandEvidence) -> bool:
-        """Return whether something newer than an outlet's answer set its state.
+    def _earliest_answer(self, request: _ReadTicket | _CommandEvidence) -> datetime | None:
+        """Return the earliest time the hub can have answered a request, on its ``clock``."""
+        return self._hub_clock.earliest_time_at(
+            request.sent_at, before=request.clock < self._hub_clock.changes
+        )
 
-        That is the reply to a read, an MQTT report or the answer to another
-        command, if the hub sent it later. Once a newer command has started, any
-        report since this one was sent counts, because it can be that command's.
-        If the times can't be compared, a read sent after the command counts as
-        newer, and so does a report that is sure to be from after it, unless it
-        can be an earlier command's.
+    def _answer_is_outdated(self, device_id: str, evidence: _CommandEvidence) -> bool:
+        """Return whether the state is newer than an outlet's answer already.
+
+        So it is if the answer's MQTT event came first: what has changed the state
+        since then was newer than that. Otherwise it is if the hub sent the reply to
+        a read, an MQTT report or the answer to another command later. Once a newer
+        command has started, any report since this one was sent counts, because it
+        can be that command's. If the times can't be compared, a read sent after the
+        command counts as newer, and so does a report that is sure to be from after
+        it, unless it can be an earlier command's.
         """
+        if evidence.shown:
+            return True
         read = self._field_reads.get(device_id, {}).get(("state",))
         if read is not None:
             later = _sent_later(read, evidence)
@@ -2493,7 +2508,6 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return later
         return (
             evidence.alone
-            and report.clock == self._hub_clock.changes
             and report.hub_time is not None
             and self._hub_clock.shows_since(report.hub_time, evidence.sent_at)
         )
@@ -3054,21 +3068,17 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         from after it answered. That is only known for its answer to a command,
         which is ordered against its answer to the read by when the hub sent them.
         For other devices, and in a reply with a report time, the hub can answer
-        from an older report. Of an outlet, that time then counts.
+        from an older report. Of an outlet, that time then counts. A report that is
+        sure to be from before the hub's clock was set is older than a reply since.
         """
         device = self._devices.get(read.device_id)
-        if (
-            device is None
-            or device.device_type != "Outlet"
-            or report.hub_time is None
-            or not read.clock == report.clock == self._hub_clock.changes
-        ):
+        if device is None or device.device_type != "Outlet" or report.hub_time is None:
             return False
-        if report.answer or read.timed:
-            answered_at = read.hub_time
-        else:
-            answered_at = self._hub_clock.earliest_time_at(read.sent_at)
-        return answered_at is not None and report.hub_time < answered_at
+        answered_at = read.hub_time if report.answer or read.timed else None
+        answered_at = answered_at or self._earliest_answer(read)
+        return answered_at is not None and (
+            (report.clock, report.hub_time) < (read.clock, answered_at)
+        )
 
     def _order_lock_event(
         self,

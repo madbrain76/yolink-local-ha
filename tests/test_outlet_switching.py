@@ -508,11 +508,11 @@ def test_action_returns_with_its_own_answer_after_a_late_report(
             if switched_on == "by ON in progress":
                 await off_done.wait()
             else:
-                late = rig.make_report("open")
+                late = rig.make_report("open", event="setState")
             return {"state": "open"}
 
         def off() -> dict:
-            rig.deliver(late or rig.make_report("open"))
+            rig.deliver(late or rig.make_report("open", event="setState"))
             if reply_time == "missing":
                 rig.ahead = None
             elif reply_time != "known":
@@ -536,6 +536,122 @@ def test_action_returns_with_its_own_answer_after_a_late_report(
         if switched_on != "by hand":
             await first
         assert [state for state, _ in itertools.groupby(rig.shown)] == [True, False]
+
+    asyncio.run(run())
+
+
+def test_answer_shows_after_late_reports_of_the_same_state_and_another() -> None:
+    """The outlet was switched on and off by hand before ON, which it answers."""
+
+    async def run() -> None:
+        rig = Rig()
+        late = [rig.make_report(state) for state in ("open", "closed")]
+
+        def on() -> dict:
+            for report in late:
+                rig.deliver(report)
+            return {"state": "open"}
+
+        rig.script = [on]
+        await asyncio.sleep(0.003)
+        await rig.entity.async_turn_on()
+        assert rig.entity.is_on is True
+
+    asyncio.run(run())
+
+
+def test_answer_shows_after_the_reports_of_two_commands_before_it() -> None:
+    """OFF, ON and OFF overlap. The MQTT events of the first two come in, then the last reply."""
+
+    async def run() -> None:
+        rig = Rig("open")
+        done = asyncio.Event()
+
+        async def step(state: str) -> dict:
+            await done.wait()
+            return {"state": state}
+
+        def last() -> dict:
+            rig.report("closed", event="setState")
+            rig.report("open", event="setState")
+            return {"state": "closed"}
+
+        rig.script = [lambda: step("closed"), lambda: step("open"), last]
+        off = asyncio.ensure_future(rig.entity.async_turn_off())
+        await rig.sent("closed")
+        on = asyncio.ensure_future(rig.entity.async_turn_on())
+        await rig.sent("closed", "open")
+        await rig.entity.async_turn_off()
+        assert rig.entity.is_on is False
+        done.set()
+        await asyncio.gather(off, on)
+        assert rig.entity.is_on is False
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["setState", "getState"])
+def test_report_does_not_undo_a_later_answer_without_a_time(method: str) -> None:
+    """The hub's clock was set back an hour ago, and only the last reply has no time."""
+
+    async def run() -> None:
+        rig = Rig(clock=make_hub_clock(ahead=3600))
+        await rig.poll()
+        assert rig.coordinator._hub_clock.changes == 1
+        late = rig.make_report("closed")
+        await asyncio.sleep(0.02)
+        rig.ahead, rig.read_state, rig.script = None, "open", [{"state": "open"}]
+        await (rig.poll() if method == "getState" else rig.entity.async_turn_on())
+        assert rig.entity.is_on is True
+
+        rig.deliver(late, late=True)
+        assert rig.entity.is_on is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["setState", "getState"])
+def test_report_made_between_two_attempts_does_not_undo_the_answer(method: str) -> None:
+    """Only the 000201 to the first attempt carries a time, and the report arrives late."""
+
+    async def run() -> None:
+        rig = Rig()
+        late: list[DeviceEvent] = []
+
+        def answer() -> dict:
+            if not late:
+                late.append(rig.make_report("closed", age=-0.005, event="setState"))
+                raise BUSY
+            rig.ahead = None
+            return {"state": "open"}
+
+        async def read() -> dict:
+            return answer()
+
+        rig.read, rig.script = read, [answer, answer]
+        await (rig.poll() if method == "getState" else rig.entity.async_turn_on())
+        assert len(rig.calls) == 2
+        assert rig.entity.is_on is True
+
+        rig.deliver(late[0], late=True)
+        assert rig.entity.is_on is True
+
+    asyncio.run(run())
+
+
+def test_answer_to_the_retry_shows_after_the_event_of_the_first_attempt() -> None:
+    """The hub's time isn't known, so the event can be from before the first attempt.
+
+    A late report shows the outlet off before the retry, which the outlet answers.
+    """
+
+    async def run() -> None:
+        rig = Rig(clock=HubClock())
+        rig.ahead = None
+        rig.script = [rig.busy("open", "closed", event="setState"), {"state": "open"}]
+        await rig.entity.async_turn_on()
+        assert rig.calls[:2] == ["open", "open"]
+        assert rig.entity.is_on is True
 
     asyncio.run(run())
 
@@ -908,6 +1024,167 @@ def test_report_shows_after_the_hub_clock_was_set_back(shown_by: str, set_back: 
             await rig.poll()
         assert rig.entity.is_on is True
         rig.report("closed")
+        assert rig.entity.is_on is False
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["setState", "getState"])
+def test_report_shows_if_the_hub_clock_was_set_back_during_a_request(method: str) -> None:
+    """The hub stamps its answer, sets its clock back, and only then is the answer in.
+
+    That can't tell on which clock it was stamped. The outlet is switched off by
+    hand afterwards, at a time that is earlier than the answer's.
+    """
+
+    async def run() -> None:
+        rig = Rig(clock=make_hub_clock(ahead=3600))
+        rig.ahead = timedelta(hours=1)
+        rig.read_state, rig.script = "open", [{"state": "open"}]
+        rig.held[0] = asyncio.Event()
+        request = asyncio.ensure_future(
+            rig.poll() if method == "getState" else rig.entity.async_turn_on()
+        )
+        await rig.sent("read" if method == "getState" else "open")
+        await asyncio.sleep(0.02)
+        rig.ahead = timedelta(0)
+        await rig.coordinator._client.get_devices()
+        assert rig.coordinator._hub_clock.changes == 1
+        rig.held[0].set()
+        await request
+        assert rig.entity.is_on is True
+
+        rig.report("closed", event="setState")
+        assert rig.entity.is_on is False
+        assert rig.coordinator._hub_clock.changes == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["setState", "getState"])
+def test_late_report_from_before_the_hub_clock_was_set_back_shows_if_it_followed_the_answer(
+    method: str,
+) -> None:
+    """The outlet is switched off by hand after its answer, which is still on its way.
+
+    Then the hub sets its clock back, and another reply shows that. The answer comes
+    in, and after it the report, over the slower connection.
+    """
+
+    async def run() -> None:
+        rig = Rig(clock=make_hub_clock(ahead=3600))
+        rig.ahead = timedelta(hours=1)
+        rig.read_state, rig.script = "open", [{"state": "open"}]
+        release = rig.hold_reply(0)
+        request = asyncio.ensure_future(
+            rig.poll() if method == "getState" else rig.entity.async_turn_on()
+        )
+        await rig.sent("read" if method == "getState" else "open")
+        await asyncio.sleep(0.02)
+        by_hand = rig.make_report("closed", age=-3600)
+        rig.ahead = timedelta(0)
+        await rig.coordinator._client.get_devices()
+        assert rig.coordinator._hub_clock.changes == 1
+        release.set()
+        await request
+        assert rig.entity.is_on is True
+
+        rig.deliver(by_hand, late=True)
+        assert rig.entity.is_on is False
+
+    asyncio.run(run())
+
+
+def test_answer_does_not_undo_what_followed_its_mqtt_event() -> None:
+    """The outlet turns on for a command and is switched off by hand right after.
+
+    Both reports arrive before the reply to the command, and only that shows that
+    the hub's clock was set ahead before all three.
+    """
+
+    async def run() -> None:
+        rig = Rig(clock=make_hub_clock(ahead=0))
+        rig.ahead = timedelta(seconds=5)
+
+        def on() -> dict:
+            rig.report("open", age=-5, event="setState")
+            return {"state": "open"}
+
+        rig.script, release = [on], rig.hold_reply(0)
+        turn_on = asyncio.ensure_future(rig.entity.async_turn_on())
+        await rig.sent("open")
+        await asyncio.sleep(0.02)
+        assert rig.entity.is_on is True
+        rig.report("closed", age=-5)
+        assert rig.coordinator._hub_clock.changes == 0
+        release.set()
+        await turn_on
+        assert rig.coordinator._hub_clock.changes == 1
+        assert rig.entity.is_on is False
+
+    asyncio.run(run())
+
+
+def test_answer_counts_if_an_earlier_command_can_have_caused_the_report() -> None:
+    """OFF is sent while ON is in progress; then ON's report comes in, and OFF's answer.
+
+    Another reply shows meanwhile that the hub's clock was set back, so OFF's answer
+    can't be ordered by its time.
+    """
+
+    async def run() -> None:
+        rig = Rig()
+        off_done = asyncio.Event()
+
+        async def on() -> dict:
+            await off_done.wait()
+            return {"state": "open"}
+
+        async def off() -> dict:
+            rig.report("open", event="setState")
+            rig.ahead = timedelta(hours=-1)
+            await rig.coordinator._client.get_devices()
+            return {"state": "closed"}
+
+        rig.script = [on, off]
+        turn_on = asyncio.ensure_future(rig.entity.async_turn_on())
+        await rig.sent("open")
+        await rig.entity.async_turn_off()
+        assert rig.coordinator._hub_clock.changes == 1
+        assert rig.entity.is_on is False
+        off_done.set()
+        await turn_on
+        assert rig.entity.is_on is False
+
+    asyncio.run(run())
+
+
+def test_answer_does_not_undo_a_report_that_shows_the_hub_clock_was_set_back() -> None:
+    """The outlet turns on for a command and is switched off by hand right after.
+
+    Both reports arrive before the reply to the command. The hub's clock was set
+    back shortly before that, which the first of them shows.
+    """
+
+    async def run() -> None:
+        rig = Rig(clock=make_hub_clock(ahead=5))
+        rig.ahead = timedelta(seconds=5)
+        rig.report("closed", age=-5)
+
+        def on() -> dict:
+            rig.ahead = timedelta(0)
+            rig.report("open", event="setState")
+            return {"state": "open"}
+
+        rig.script, rig.held[0] = [on], asyncio.Event()
+        turn_on = asyncio.ensure_future(rig.entity.async_turn_on())
+        await rig.sent("open")
+        await asyncio.sleep(0.02)
+        assert rig.entity.is_on is True
+        rig.report("closed")
+        rig.held[0].set()
+        await turn_on
+        assert rig.coordinator._hub_clock.changes == 1
         assert rig.entity.is_on is False
 
     asyncio.run(run())
