@@ -12,6 +12,7 @@ from yolink_test_helpers import make_coordinator, make_device
 
 import custom_components.yolocal.coordinator as coordinator_module
 import custom_components.yolocal.sensor as sensor_module
+from custom_components.yolocal.api.client import MqttConnection
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.sensor import (
     YoLocalSignalStrengthSensor,
@@ -198,7 +199,7 @@ def test_older_lock_report_keeps_the_newer_signal(monkeypatch) -> None:
     assert sensor.native_value == -64
 
     for payload in (newer, older):
-        coordinator._on_device_event(DeviceEvent.from_payload(payload), connection={})
+        coordinator._on_device_event(DeviceEvent.from_payload(payload), connection=MqttConnection())
         assert coordinator.get_state(device.device_id)["state"]["lock"] == "unlocked"
         assert sensor.native_value == -57
 
@@ -224,7 +225,7 @@ def test_older_lock_report_without_a_state_keeps_the_newer_signal(monkeypatch) -
     coordinator, device = _lock_v2_2(monkeypatch, newer)
     sensor = _signal_sensor(coordinator, device)
     for payload in (newer, older):
-        coordinator._on_device_event(DeviceEvent.from_payload(payload), connection={})
+        coordinator._on_device_event(DeviceEvent.from_payload(payload), connection=MqttConnection())
         assert sensor.native_value == -57
 
 

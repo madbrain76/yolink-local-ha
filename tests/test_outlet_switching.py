@@ -24,7 +24,12 @@ from yolink_test_helpers import (
 import custom_components.yolocal.api.client as client_module
 import custom_components.yolocal.coordinator as coordinator_module
 import custom_components.yolocal.switch as switch_module
-from custom_components.yolocal.api.client import ApiError, HubClock, YoLinkClient
+from custom_components.yolocal.api.client import (
+    ApiError,
+    HubClock,
+    MqttConnection,
+    YoLinkClient,
+)
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.switch import YoLocalSwitch
 
@@ -217,7 +222,7 @@ class Rig:
         One that comes in after what was sent later arrives over the connection to
         the hub's other address: on one connection, MQTT keeps the order.
         """
-        self.coordinator._on_device_event(report, {} if late else None)
+        self.coordinator._on_device_event(report, MqttConnection() if late else None)
 
     def make_report(
         self, state: str, age: float = 0, event: str = "StatusChange"
@@ -841,7 +846,7 @@ def test_late_report_does_not_undo_a_later_read(arrives: str) -> None:
         poll = asyncio.ensure_future(rig.poll())
         await rig.sent("read")
         if arrives == "during the read":
-            rig.deliver(late)
+            rig.deliver(late, late=True)
             assert rig.entity.is_on is True
         await poll
         if arrives == "after it":
