@@ -18,7 +18,7 @@ from lock_v2_helpers import (
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
 import custom_components.yolocal.coordinator as coordinator_module
-from custom_components.yolocal.api.client import ApiError
+from custom_components.yolocal.api.client import ApiError, MqttConnection
 from custom_components.yolocal.api.mqtt import (
     DeviceEvent,
 )
@@ -616,7 +616,7 @@ def lock_harness():
     """A LockV2 coordinator fed captured MQTT events with hub send times.
 
     One with an earlier time than the one before it comes in late, over a
-    connection of its own ({}) to the hub's other address: a single connection
+    connection of its own to the hub's other address: a single connection
     delivers a device's events in the order the hub sent them.
     """
     coordinator = make_coordinator()
@@ -633,7 +633,7 @@ def lock_harness():
         connection = None
         if hub_ms is not None:
             raw["time"] = hub_ms
-            connection = {} if hub_ms < last_ms else None
+            connection = MqttConnection() if hub_ms < last_ms else None
             last_ms = hub_ms
         coordinator._on_device_event(
             DeviceEvent(device_id=device.device_id, event=payload["event"], data=payload["data"], raw=raw),

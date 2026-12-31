@@ -6,11 +6,11 @@ import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 import aiohttp
 
@@ -27,14 +27,13 @@ HUB_TIME_RESOLUTION = 0.001
 # second: time synchronization adjusts a running clock by at most 500 ppm, and
 # there are two of them.
 CLOCK_DRIFT = 0.001
-# How long after the hub's clock was set, in seconds, MQTT can still deliver what
-# the hub stamped before that.
+# How long after the hub's clock was set, in seconds, no report confirms a command,
+# because MQTT can still deliver what the hub stamped before that.
 CLOCK_SETTLING = 10.0
-
-# When the hub sent the last MQTT message of each device: the clock that time is from
-# (``HubClock.changes``), and the time. In that order, so that later ones compare as
-# greater.
-type MessageTimes = dict[str, tuple[int, datetime]]
+# The latest an MQTT connection that stalled can bring a message, in seconds. If
+# nothing comes in for that long, not even the answer to a ping, the client closes
+# it (its keepalive is 60 seconds).
+MQTT_DELAY = 120.0
 # How many messages of a device are remembered, to recognise what is sent again.
 MESSAGES_KEPT = 100
 
@@ -108,6 +107,31 @@ class ApiError(Exception):
         super().__init__(f"{prefix}: {code} {desc}".strip())
 
 
+class MessageTime(NamedTuple):
+    """When the hub sent an MQTT message, by its own clock.
+
+    A message that arrives soon after that clock was set can be from before that.
+    ``sent_on`` is the first clock (``HubClock.changes``) the time ``at`` can be from,
+    and ``clock`` the last. Of two messages, the later one compares as greater.
+    """
+
+    sent_on: int
+    at: datetime
+    clock: int
+
+
+@dataclass(slots=True)
+class MqttConnection:
+    """The last message of each device that an MQTT connection has brought.
+
+    It brings what the hub sends after ``opened_at`` (``monotonic()`` seconds), which
+    is long ago if not given.
+    """
+
+    opened_at: float = 0.0
+    latest: dict[str, MessageTime] = field(default_factory=dict)
+
+
 class HubClock:
     """The hub's clock, as its API replies and MQTT messages show it.
 
@@ -132,25 +156,35 @@ class HubClock:
         # The least and the most the hub's clock can be ahead of monotonic(), in
         # seconds, and the monotonic() time that was known at.
         self._known: tuple[float, float, float] | None = None
-        # Per device, when the hub sent its latest MQTT messages, in the order they
-        # first arrived, each with the clock that time is from.
-        self._arrived: dict[str, dict[datetime, int]] = {}
-        # The last ones to arrive without saying on which connection.
-        self._messages: MessageTimes = {}
+        # The same for the hub's clock as it was before it was last set.
+        self._known_before: tuple[float, float, float] | None = None
+        # Per device, its latest MQTT messages, in the order they first arrived.
+        self._arrived: dict[str, dict[datetime, MessageTime]] = {}
+        # What arrived without saying on which connection.
+        self._connection = MqttConnection()
 
-    def _ahead_at(self, local_time: float) -> tuple[float, float] | None:
-        """Return the least and the most the hub's clock was ahead at a local time."""
-        if self._known is None:
+    def _ahead_at(
+        self, local_time: float, *, before: bool = False
+    ) -> tuple[float, float] | None:
+        """Return the least and the most the hub's clock was ahead at a local time.
+
+        Or, with ``before``, that clock as it was before it was last set.
+        """
+        if (known := self._known_before if before else self._known) is None:
             return None
-        least, most, known_at = self._known
+        least, most, known_at = known
         drift = abs(local_time - known_at) * CLOCK_DRIFT
         return least - drift, most + drift
 
     def note_reply(
         self, hub_time: datetime | None, sent_at: float, received_at: float
     ) -> None:
-        """Learn from a reply to a request sent and answered at these local times."""
-        if hub_time is None:
+        """Learn from a reply to a request sent and answered at these local times.
+
+        If the hub's clock turned out to be set while a request was under way, its
+        reply can be from before or after that, so it shows nothing.
+        """
+        if hub_time is None or (self._changed_at is not None and sent_at < self._changed_at):
             return
         stamp = hub_time.timestamp()
         least, most = stamp - received_at, stamp + HUB_TIME_RESOLUTION - sent_at
@@ -158,73 +192,133 @@ class HubClock:
             if least <= known[1] and known[0] <= most:
                 least, most = max(least, known[0]), min(most, known[1])
             else:
-                self.changes += 1
-                self._changed_at = received_at
+                self._note_change(received_at)
         self._known = (least, most, received_at)
 
-    def new_connection(self) -> MessageTimes:
+    def _note_change(self, noticed_at: float) -> None:
+        """Note that the hub's clock was set, some time before a local time."""
+        self.changes += 1
+        self._changed_at = noticed_at
+        self._known, self._known_before = None, self._known
+
+    def new_connection(self) -> MqttConnection:
         """Return what ``note_message`` needs to follow a new MQTT connection.
 
         It brings what the hub sends from now on, so its messages follow the ones
         that have arrived already, on whichever connection.
         """
-        return {
-            device_id: max((clock, hub_time) for hub_time, clock in arrived.items())
-            for device_id, arrived in self._arrived.items()
-        }
+        latest = {device_id: max(sent.values()) for device_id, sent in self._arrived.items()}
+        return MqttConnection(monotonic(), latest)
 
     def note_message(
         self,
         device_id: str,
         hub_time: datetime | None,
-        connection: MessageTimes | None = None,
+        connection: MqttConnection | None = None,
         *,
         copy: bool = False,
-    ) -> None:
+    ) -> MessageTime | None:
         """Learn from an MQTT message of a device, as it arrives on a connection.
 
         MQTT delivers what is published on one topic in that order, and each device
         has its own topic. A message with an earlier time than the one it follows
         on its connection was therefore sent later, after the hub's clock was set
-        back. How far is only known from the next reply.
+        back. So was one with an earlier time than the clock can have shown when the
+        connection was opened. That is a change not seen yet, unless what came
+        before it can be from before the last one (``_place``). How far the clock was
+        set back is only known from the next reply.
 
         That says nothing about messages on two connections, one for each address of
         the hub, where one can overtake another. Nor about a copy of a message that
         arrived before, on the other connection or because the hub sent it again: it
         has the same time, from the clock the hub had then. ``copy`` says so of one
         from before Home Assistant was restarted.
+
+        Return when the hub sent the message.
         """
         if hub_time is None:
-            return
-        messages = self._messages if connection is None else connection
-        arrived = self._arrived.setdefault(device_id, {})
+            return None
+        connection = connection or self._connection
+        arrived = self._arrived.get(device_id, {})
+        latest = connection.latest.get(device_id)
         copy = copy or hub_time in arrived
-        sent = arrived.get(hub_time, self.changes), hub_time
-        if sent < messages.get(device_id, sent):
+        message = arrived.get(hub_time) or self._place(hub_time, connection, latest)
+        opened = self.earliest_time_at(connection.opened_at)
+        if (latest is not None and message < latest) or (
+            message.sent_on == self.changes and opened is not None and hub_time < opened
+        ):
             if copy:
-                return
-            self.changes += 1
-            self._changed_at = monotonic()
-            self._known = None
-            sent = self.changes, hub_time
-        messages[device_id] = sent
-        arrived[hub_time] = sent[0]
+                return message
+            self._note_change(monotonic())
+            message = MessageTime(self.changes, hub_time, self.changes)
+        connection.latest[device_id] = arrived[hub_time] = message
+        self._arrived[device_id] = arrived
         if len(arrived) > MESSAGES_KEPT:
             del arrived[next(iter(arrived))]
+        return message
 
-    def earliest_time_at(self, local_time: float) -> datetime | None:
+    def clock_of(self, device_id: str, reported_at: datetime, within: timedelta) -> int | None:
+        """Return the first clock a report can be from, by the MQTT message it came in.
+
+        The hub sent that ``within`` so long of when it says the device reported.
+        None if no such message has arrived.
+        """
+        arrived = self._arrived.get(device_id, {}).values()
+        near = (sent.sent_on for sent in arrived if abs(sent.at - reported_at) <= within)
+        return next(near, None)
+
+    def _place(
+        self, hub_time: datetime, connection: MqttConnection, latest: MessageTime | None
+    ) -> MessageTime:
+        """Return which clocks a new message can be from that follows ``latest``.
+
+        That includes the one from before the clock was last set, if the message can be
+        that old (``_can_be_from_before``) and its time isn't earlier than what it
+        follows. If the clock has yet to reach that time, it is the only one.
+        """
+        message = MessageTime(self.changes, hub_time, self.changes)
+        if not self._can_be_from_before(hub_time, connection.opened_at):
+            return message
+        before = message._replace(sent_on=self.changes - 1)
+        if latest is not None and before < latest:
+            return message
+        now = self.latest_time_at(monotonic())
+        if now is not None and hub_time > now:
+            before = before._replace(clock=before.sent_on)
+        return before
+
+    def _can_be_from_before(self, hub_time: datetime, opened_at: float) -> bool:
+        """Return whether a message can be from before the hub's clock was last set.
+
+        If so, it was sent after its connection was opened, at most ``MQTT_DELAY`` ago,
+        and has a time that the clock can have shown in between. That is only checked
+        if a reply had shown the hub's time.
+        """
+        since = max(opened_at, monotonic() - MQTT_DELAY)
+        if self._changed_at is None or self._changed_at < since:
+            return False
+        first = self.earliest_time_at(since, before=True)
+        last = self.latest_time_at(self._changed_at, before=True)
+        return first is None or last is None or first <= hub_time <= last
+
+    def earliest_time_at(
+        self, local_time: float, *, before: bool = False
+    ) -> datetime | None:
         """Return the earliest time the hub can have stamped at a local time.
 
         Anything it stamped with an earlier one is sure to be from before that
-        local time. None while no reply has shown the hub's time.
+        local time. None while no reply has shown the hub's time. ``before`` is as
+        in ``_ahead_at``.
         """
-        if (ahead := self._ahead_at(local_time)) is None:
+        if (ahead := self._ahead_at(local_time, before=before)) is None:
             return None
         return datetime.fromtimestamp(local_time + ahead[0] - HUB_TIME_RESOLUTION, UTC)
 
-    def latest_time_at(self, local_time: float) -> datetime | None:
+    def latest_time_at(
+        self, local_time: float, *, before: bool = False
+    ) -> datetime | None:
         """Return the latest the hub's clock can have shown at a local time."""
-        if (ahead := self._ahead_at(local_time)) is None:
+        if (ahead := self._ahead_at(local_time, before=before)) is None:
             return None
         return datetime.fromtimestamp(local_time + ahead[1], UTC)
 

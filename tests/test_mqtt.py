@@ -9,6 +9,7 @@ import threading
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -397,25 +398,33 @@ def test_updates_are_ordered_by_the_connection_that_brings_them(monkeypatch) -> 
     unlocked, locked = (lock_v2_capture("LockV2-1", f"mqtt_00{n}.json") for n in (37, 38))
     assert (unlocked["time"], locked["time"]) == (1795014312729, 1795014318793)
 
+    def connect(coordinator, host: str, seconds_ago: float) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "custom_components.yolocal.api.client.monotonic",
+                lambda: monotonic() - seconds_ago,
+            )
+            asyncio.run(coordinator._connect_mqtt_host(host))
+
     def shown_after(*connections: int) -> str:
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
         coordinator = make_coordinator()
         coordinator._token_manager = FakeHostTokenManager()
         lock = make_device(device_id="LockV2-1", device_type="LockV2", model="YS7616-UC")
         coordinator._devices[lock.device_id] = lock
         clients.clear()
         for host in ("ethernet.local", "wifi.local"):
-            asyncio.run(coordinator._connect_mqtt_host(host))
+            connect(coordinator, host, seconds_ago=10)
         for connection, payload in zip(connections, (locked, unlocked), strict=True):
             if connection == len(clients):
                 del coordinator._mqtt_clients["ethernet.local"]  # It was lost.
-                asyncio.run(coordinator._connect_mqtt_host("ethernet.local"))
+                connect(coordinator, "ethernet.local", seconds_ago=0)
             # Now, as an event this old would be ignored.
             sent_at = now_ms + payload["time"] - locked["time"]
             event = DeviceEvent.from_payload({**payload, "time": sent_at})
             clients[connection].deliver(event)
         return coordinator.get_state(lock.device_id)["state"]["lock"]
 
-    now_ms = int(datetime.now(UTC).timestamp() * 1000)
     assert shown_after(0, 0) == "unlocked"
     assert shown_after(0, 1) == "locked"
     assert shown_after(0, 2) == "unlocked"

@@ -17,7 +17,7 @@ from custom_components.yolocal.api.auth import TokenManager
 from custom_components.yolocal.api.client import (
     ApiError,
     HubClock,
-    MessageTimes,
+    MqttConnection,
     YoLinkClient,
     create_session,
     notify_requests,
@@ -228,25 +228,38 @@ def test_hub_clock_tells_what_was_stamped_after_a_moment(monkeypatch, shown_by: 
     assert not since(14, 2.5, now=15)
 
 
-def test_hub_clock_was_set_back_if_a_message_is_older_than_the_one_it_follows() -> None:
+def _hub_clock_at(monkeypatch, noon: datetime) -> tuple[HubClock, Callable[[float], None]]:
+    """Return a hub clock that showed ``noon`` at 1000 s, and what moves the time on."""
+    clock = HubClock()
+
+    def at(local_time: float) -> None:
+        monkeypatch.setattr(client_module, "monotonic", lambda: local_time)
+
+    at(1000)
+    clock.note_reply(noon, 1000, 1000)
+    return clock, at
+
+
+def test_hub_clock_was_set_back_if_a_message_is_older_than_the_one_it_follows(
+    monkeypatch,
+) -> None:
     """MQTT keeps a device's messages in order on a connection, but not between two.
 
     Whatever shows a change first, a message or a reply, it counts once. How far
     the clock is off is then not known until the next reply.
     """
     noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
-    clock = HubClock()
-    now = monotonic()
-    clock.note_reply(noon, now, now)
+    clock, at = _hub_clock_at(monkeypatch, noon)
     first, second = clock.new_connection(), clock.new_connection()
 
     def arrives(
-        device: str, seconds: float | None, connection: MessageTimes, *, copy: bool = False
+        device: str, seconds: float | None, connection: MqttConnection, *, copy: bool = False
     ) -> int:
         hub_time = None if seconds is None else noon + timedelta(seconds=seconds)
         clock.note_message(device, hub_time, connection, copy=copy)
         return clock.changes
 
+    at(1011)
     assert arrives("meter", 5, first) == 0
     assert arrives("meter", 10, first) == 0
     assert arrives("meter", 9, second) == 0  # Overtaken by the one before it.
@@ -255,33 +268,145 @@ def test_hub_clock_was_set_back_if_a_message_is_older_than_the_one_it_follows() 
     assert arrives("meter", 5, first) == 0  # The hub sent it again.
     assert arrives("meter", 5, clock.new_connection()) == 0
     assert arrives("meter", 4, first, copy=True) == 0  # From before a restart.
-    assert clock.latest_time_at(now) is not None
+    assert clock.latest_time_at(1011) is not None
 
+    at(1012)
     assert arrives("meter", 8, first) == 1  # The clock was set back.
-    assert clock.latest_time_at(now) is None
-    assert not clock.shows_since(noon + timedelta(seconds=8), now)
+    assert clock.latest_time_at(1012) is None
+    assert not clock.shows_since(noon + timedelta(seconds=8), 1000)
     # The other connection brings the same two messages, then the next one.
     assert arrives("meter", 10, second) == 1
     assert arrives("meter", 8, second) == 1
     assert arrives("meter", 8.5, second) == 1
     assert arrives("lock", 4, first) == 1
-    clock.note_reply(noon - timedelta(seconds=2), now, now)
+    clock.note_reply(noon + timedelta(seconds=9), 1013, 1013)
     assert clock.changes == 1
 
-    clock.note_reply(noon - timedelta(minutes=1), now, now)
+    clock.note_reply(noon + timedelta(seconds=-60), 1200, 1200)
     assert clock.changes == 2
-    assert arrives("meter", -50, first) == 2
+    at(1201)
+    assert arrives("meter", -59, first) == 2
     # A copy of what the hub sent before that doesn't make the next one look older.
     assert arrives("meter", 10, first) == 2
-    assert arrives("meter", -45, first) == 2
+    assert arrives("meter", -58, first) == 2
     # Nor does it hide that the clock is set back again.
     assert arrives("meter", 10, first) == 2
-    assert arrives("meter", -46, first) == 3
+    assert arrives("meter", -59.5, first) == 3
     # A new connection brings nothing that was sent before what has arrived already,
     # the last of which can have been late.
-    assert arrives("meter", -40, first) == 3
-    assert arrives("meter", -42, second) == 3
-    assert arrives("meter", -41, clock.new_connection()) == 4
+    assert arrives("meter", -55, first) == 3
+    assert arrives("meter", -57, second) == 3
+    assert arrives("meter", -56, clock.new_connection()) == 4
+
+
+@pytest.mark.parametrize("noticed_by", ["reply", "message"])
+def test_a_delayed_message_does_not_count_a_change_of_the_hub_clock_again(
+    monkeypatch, noticed_by: str
+) -> None:
+    """The first message of a device to arrive can be from before that change.
+
+    So the next one, with an earlier time, shows nothing new. That it can is no
+    longer so if it would have come in too late, or was sent on a connection that
+    was opened since.
+    """
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+
+    def changes(first: float, second: float, *, arrive_at: float, opened_at: float) -> int:
+        clock, at = _hub_clock_at(monkeypatch, noon)
+        at(1009)
+        clock.note_message("lock", noon + timedelta(seconds=9))
+        at(1010)  # The clock was set back by 5 seconds.
+        if noticed_by == "reply":
+            clock.note_reply(noon + timedelta(seconds=5), 1010, 1010)
+        else:
+            clock.note_message("lock", noon + timedelta(seconds=5))
+            clock.note_reply(noon + timedelta(seconds=6), 1011, 1011)
+        assert clock.changes == 1
+        at(opened_at)
+        connection = clock.new_connection()
+        at(arrive_at)
+        for seconds in (first, second):
+            clock.note_message("meter", noon + timedelta(seconds=seconds), connection)
+        return clock.changes
+
+    assert changes(9.5, 7, arrive_at=1014, opened_at=1000) == 1
+    assert changes(8, 7, arrive_at=1014, opened_at=1000) == 1
+    assert changes(11, 10.5, arrive_at=1017, opened_at=1000) == 2  # Later than 1010.
+    assert changes(9.5, 9, arrive_at=1200, opened_at=1000) == 2
+    assert changes(9.5, 9, arrive_at=1016, opened_at=1012) == 2
+
+
+@pytest.mark.parametrize("set_by", [-3600, 60])
+def test_a_message_is_placed_before_or_after_a_change_of_the_hub_clock(
+    monkeypatch, set_by: int
+) -> None:
+    """Its time tells, as far as the clock can't have shown it on both sides."""
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock, at = _hub_clock_at(monkeypatch, noon)
+    at(1005)
+    connection = clock.new_connection()
+    clock.note_reply(noon + timedelta(seconds=10 + set_by), 1010, 1010)
+
+    def sent_on(device: str, seconds: float) -> int:
+        sent = clock.note_message(device, noon + timedelta(seconds=seconds), connection)
+        return sent.sent_on
+
+    at(1012)
+    assert sent_on("late", 6) == 0
+    assert sent_on("late", 7) == 0
+    assert sent_on("meter", 11 + set_by) == 1
+    assert sent_on("late", 12 + set_by) == 1
+    assert clock.changes == 1
+    # The meter's message was sent after the change, so this is another one.
+    assert sent_on("meter", 10 + set_by) == 2
+
+
+def test_messages_alone_show_when_the_hub_clock_was_set_back(monkeypatch) -> None:
+    """Without a reply, what arrives soon after that can be from before it."""
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock = HubClock()
+
+    def arrive(at: float, device: str, *seconds: float) -> int:
+        monkeypatch.setattr(client_module, "monotonic", lambda: at)
+        for second in seconds:
+            clock.note_message(device, noon + timedelta(seconds=second))
+        return clock.changes
+
+    assert arrive(1000, "lock", 5, 0) == 1
+    assert arrive(1100, "meter", 5, 4) == 1
+    assert arrive(1200, "plug", 200, 199) == 2
+
+
+def test_a_message_from_before_its_connection_shows_that_the_hub_clock_was_set_back(
+    monkeypatch,
+) -> None:
+    """A connection brings only what the hub sends after it was opened."""
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock, at = _hub_clock_at(monkeypatch, noon)
+    at(1020)
+    connection = clock.new_connection()
+    at(1022)
+    clock.note_message("meter", noon + timedelta(seconds=19), copy=True, connection=connection)
+    assert clock.new_connection().latest == {}
+    clock.note_message("meter", noon + timedelta(seconds=20.5), connection)
+    assert clock.changes == 0
+    sent = clock.note_message("lock", noon + timedelta(seconds=19), connection)
+    assert clock.changes == sent.sent_on == 1
+
+
+def test_a_reply_under_way_while_the_hub_clock_was_set_shows_nothing(monkeypatch) -> None:
+    """It can be stamped before or after that, so the next one doesn't count again."""
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    clock, at = _hub_clock_at(monkeypatch, noon)
+    at(1010)
+    for seconds in (10, 5):  # The clock was set back by 5 seconds.
+        clock.note_message("meter", noon + timedelta(seconds=seconds))
+    clock.note_reply(noon + timedelta(seconds=9.9), 1009.9, 1010.1)
+    assert clock.latest_time_at(1010) is None
+    clock.note_reply(noon + timedelta(seconds=6), 1011, 1011)
+    clock.note_reply(noon + timedelta(seconds=9.8), 1009.8, 1011.1)
+    clock.note_reply(noon + timedelta(seconds=7), 1012, 1012)
+    assert clock.changes == 1
 
 
 def test_hub_clock_remembers_only_so_many_messages(monkeypatch) -> None:

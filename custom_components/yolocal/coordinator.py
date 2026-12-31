@@ -39,7 +39,7 @@ from .api import (
     create_session,
     notify_requests,
 )
-from .api.client import HubHttpStatus, MessageTimes
+from .api.client import HubHttpStatus, MessageTime, MqttConnection
 from .const import (
     DEVICE_DISCOVERY_INTERVAL,
     DOMAIN,
@@ -352,12 +352,15 @@ class _FieldReport:
     ``sequence`` is the update's place in the coordinator's send order,
     ``timed`` whether it carried a device report time, ``hub_time`` when the hub
     sent it, and ``clock`` the hub clock that time is from (``HubClock.changes``).
+    If that isn't sure, ``sent_on`` is the first it can be from, and ``clock`` the
+    last (``MessageTime``).
     """
 
     sequence: int
     timed: bool
     hub_time: datetime | None = None
     clock: int = 0
+    sent_on: int | None = None
 
 
 # Payload keys that are not device values reported under their own name.
@@ -489,13 +492,30 @@ class FieldMark(NamedTuple):
     hub sent that event (for a confirmed setting, the hub's time when that read was
     sent), and ``clock`` the hub clock that is from (``HubClock.changes``). What set
     the field may not have a hub time. It is then not ``dated``, and ``hub_time``
-    is still the one from before.
+    is still the one from before. ``sent_on`` is as in ``_FieldReport``, for an event.
     """
 
     at: float
     hub_time: datetime | None
     clock: int
     dated: bool
+    sent_on: int | None = None
+
+
+def _sent_before(message: MessageTime, update: FieldMark | _FieldReport) -> bool:
+    """Return whether the hub sent an MQTT message before the update that set a field.
+
+    Of two messages that arrived soon after the hub's clock was set, one can be known
+    to be from after that, and the other not. Then the other is the older one: its
+    connection brings what the hub sent in order, and has yet to bring the first.
+    What didn't come over MQTT says nothing about that, so if a message can be from
+    after the clock was set, its time decides.
+    """
+    if update.hub_time is None:
+        return False
+    if update.sent_on is None:
+        return (message.clock, message.at) < (update.clock, update.hub_time)
+    return (message.sent_on, message.at) < (update.sent_on, update.hub_time)
 
 
 def _lock_field_paths(state: dict[str, Any]) -> set[str]:
@@ -682,7 +702,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # reply never overwrites a field that a newer update reported.
         self._field_reports: dict[str, dict[FieldPath, _FieldReport]] = {}
         # The last device report a reply was seen to carry, as its report time, and
-        # the hub clock it was first seen with (_report_clock).
+        # the hub clock that is from (_report_clock).
         self._report_clocks: dict[str, tuple[datetime, int]] = {}
         # Per device, the place in the send order of the newest thing that
         # showed it online (True) and offline (False), see _note_availability.
@@ -1489,15 +1509,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     def _mark_fields(
         self, device_id: str, paths: set[str], hub_time: datetime | None, *,
-        observed_at: float | None = None,
+        observed_at: float | None = None, sent: MessageTime | None = None,
     ) -> None:
         if not paths:
             return
         marks = self._field_marks.setdefault(device_id, {})
         observed_at = monotonic() if observed_at is None else observed_at
-        mark = FieldMark(
-            observed_at, hub_time, self._hub_clock.changes, dated=hub_time is not None
-        )
+        sent_on, hub_time, clock = sent or (None, hub_time, self._hub_clock.changes)
+        mark = FieldMark(observed_at, hub_time, clock, hub_time is not None, sent_on)
         for path in paths:
             if path in marks and not mark.dated:
                 marks[path] = marks[path]._replace(at=observed_at, dated=False)
@@ -1536,16 +1555,21 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         The hub repeats its last report until the device sends a new one. However
         often its clock is set meanwhile, that report's time stays from the first.
-        A time that the hub's clock has yet to reach is from before it was set back.
+        That is known once MQTT has brought the report too. Until then, it is the
+        clock at the time it is first seen here, except that a time which that has yet
+        to reach is from before it was set back.
         """
         seen = self._report_clocks.get(device_id)
-        if seen is None or seen[0] != reported_at:
+        clock = self._hub_clock.clock_of(device_id, reported_at, SAME_REPORT)
+        if clock is None and seen is not None and seen[0] == reported_at:
+            return seen[1]
+        if clock is None:
             clock = self._hub_clock.changes
             latest = self._hub_clock.latest_time_at(monotonic())
             if latest is not None and reported_at > latest:
                 clock -= 1
-            seen = self._report_clocks[device_id] = (reported_at, clock)
-        return seen[1]
+        self._report_clocks[device_id] = (reported_at, clock)
+        return clock
 
     def _newer_reported_fields(
         self, ticket: _ReadTicket, incoming: dict[str, Any]
@@ -1924,15 +1948,15 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         payload: dict[str, Any],
         *,
         read: _ReadTicket | None = None,
-        hub_time: datetime | None = None,
+        sent: MessageTime | None = None,
         brought: Iterable[FieldPath] = (),
     ) -> None:
         """Record the device payload behind the state that was just stored.
 
         Every path that applies a device's reported state (MQTT reports,
         polls, discovery and command reads) calls this right after storing it.
-        An MQTT update marks the fields it ``brought`` (see
-        ``_drop_overtaken_fields``) as newer than any reply still in flight, and
+        An MQTT update, which the hub ``sent`` then, marks the fields it ``brought``
+        (see ``_drop_overtaken_fields``) as newer than any reply still in flight, and
         the device as online unless it says otherwise. A read reply (``read``) is
         recorded by its read's send order instead, since it supersedes only
         replies to reads sent before it. The coordinator's own changes (an offline
@@ -1949,7 +1973,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 applied[device_id] = max(applied.get(device_id, 0), read.sequence)
             return
         sequence = next(self._send_order)
-        report = _FieldReport(sequence, timed, hub_time, self._hub_clock.changes)
+        sent_on, hub_time, clock = sent or (None, None, self._hub_clock.changes)
+        report = _FieldReport(sequence, timed, hub_time, clock, sent_on)
         self._field_reports.setdefault(device_id, {}).update(
             dict.fromkeys(brought, report)
         )
@@ -1961,19 +1986,20 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         payload: dict[str, Any],
         *,
         read: _ReadTicket | None = None,
-        hub_time: datetime | None = None,
+        sent: MessageTime | None = None,
     ) -> None:
         """Give an update that was just applied to the commands waiting for evidence.
 
         Callers pass each device update once the cache has taken it in: the
-        reply to a read (``read``), or an MQTT report other than a getState echo
-        with the ``hub_time`` it was sent at. It confirms a command only if
+        reply to a read (``read``), or an MQTT report other than a getState echo,
+        which the hub ``sent`` then. It confirms a command only if
 
         - it is from after the command's latest setState attempt. A read must
           have been sent after it. Values that carry a time (their report's, or
           else the MQTT packet's) must also be from after it on the hub's clock:
           a report made earlier can arrive, or be what the hub answers with,
-          later (see ``HubClock.shows_since``).
+          later (see ``HubClock.shows_since``). A report that can be from before
+          that clock was last set doesn't count.
         - it shows the command's values, and the cache does too. The cache keeps
           the newer value of every field, by the rules of the device type, so a
           reply that a newer update contradicts confirms nothing.
@@ -1983,7 +2009,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         values, the device changed after carrying it out, and sending the command
         again would undo that change.
         """
-        reported_at = _parse_timestamp(payload.get("reportAt")) or hub_time
+        reported_at = _parse_timestamp(payload.get("reportAt")) or (sent and sent.at)
+        if reported_at is not None:
+            clock = sent.sent_on if sent else self._report_clock(device_id, reported_at)
+            if clock != self._hub_clock.changes:
+                return
         current = self._states.get(device_id, {})
         for evidence in self._command_evidence.get(device_id, ()):
             if evidence.after is None or (
@@ -2551,7 +2581,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     @callback
     def _on_device_event(
-        self, event: DeviceEvent, connection: MessageTimes | None = None
+        self, event: DeviceEvent, connection: MqttConnection | None = None
     ) -> None:
         """Handle a device event from MQTT, and from which ``connection`` it came.
 
@@ -2561,8 +2591,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if self._shutdown:
             # The final save has started or finished; nothing changes after it.
             return
+        sent = None
         if not self._mqtt_event_is_delayed(event):
-            self._hub_clock.note_message(
+            sent = self._hub_clock.note_message(
                 event.device_id,
                 self._mqtt_event_timestamp(event),
                 connection,
@@ -2663,17 +2694,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             _LOGGER.debug("Ignoring older MQTT report for %s", device_id)
             return
         read_echo = event.event.endswith(".getState")
-        hub_time = self._mqtt_event_timestamp(event)
         stale_fields: set[str] = set()
         cached_read = False
         brought: set[FieldPath] = set()
         if device.device_type == LOCK_V2_DEVICE_TYPE:
             normalized_event, stale_fields, cached_read = self._order_lock_event(
-                device, event, normalized_event
+                device, event, normalized_event, sent
             )
         else:
             normalized_event, brought = self._drop_overtaken_fields(
-                device, normalized_event, hub_time
+                device, normalized_event, sent
             )
             if read_echo:
                 # Only the values count, as for a LockV2. The read may have been
@@ -2730,36 +2760,30 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 # HTTP reply to the same read. Like a read, it supersedes no
                 # reply in flight; the HTTP reply, not the echo, is what can
                 # confirm a command (LockV2 echoes are state_only above).
-                self._note_reported(
-                    device_id, normalized_event, hub_time=hub_time, brought=brought
-                )
-                self._note_command_evidence(device_id, normalized_event, hub_time=hub_time)
+                self._note_reported(device_id, normalized_event, sent=sent, brought=brought)
+                self._note_command_evidence(device_id, normalized_event, sent=sent)
             self._dispatch_device_event(device, event.event, event_data)
 
     def _drop_overtaken_fields(
-        self, device: Device, update: dict[str, Any], hub_time: datetime | None
+        self, device: Device, update: dict[str, Any], sent: MessageTime | None
     ) -> tuple[dict[str, Any], set[FieldPath]]:
         """Return the part of an MQTT update to apply, and the fields it brings.
 
         With a connection to each of the hub's addresses, updates can arrive in
-        another order than the hub sent them. A setting that an update sent later
-        has reported already keeps its value. Hub times from before and after the
-        hub's clock was set can't be compared, so then the latest one to arrive
-        wins. Everything but settings always applies as it arrives, so that no
-        doubt about the clock can hold back a leak alert. A LockV2 has its own
-        ordering (``_order_lock_event``).
+        another order than the hub ``sent`` them. A setting that an update sent later
+        has reported already keeps its value (``_sent_before``). Everything but
+        settings always applies as it arrives, so that no doubt about the hub's clock
+        can hold back a leak alert. A LockV2 has its own ordering
+        (``_order_lock_event``).
         """
         fields = _reported_fields(update)
-        if hub_time is None:
+        if sent is None:
             return update, fields
         device_id = device.device_id
         newer = {
             path
             for path, report in self._field_reports.get(device_id, {}).items()
-            if path[0] == "attributes"
-            and report.hub_time is not None
-            and report.clock == self._hub_clock.changes
-            and hub_time < report.hub_time
+            if path[0] == "attributes" and _sent_before(sent, report)
         }
         if not newer:
             return update, fields
@@ -2773,7 +2797,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         return kept, brought & _reported_fields(kept)
 
     def _order_lock_event(
-        self, device: Device, event: DeviceEvent, normalized: dict[str, Any]
+        self,
+        device: Device,
+        event: DeviceEvent,
+        normalized: dict[str, Any],
+        sent: MessageTime | None,
     ) -> tuple[dict[str, Any], set[str], bool]:
         """Order a LockV2 MQTT event against newer values, field by field.
 
@@ -2790,16 +2818,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         paths = _lock_field_paths(normalized)
         if not paths:
             return normalized, set(), cached_read
-        hub_time = self._mqtt_event_timestamp(event)
         marks = self._field_marks.get(device.device_id, {})
         stale = {
             path
             for path in paths
-            if hub_time is not None
-            and path in marks
-            and marks[path].hub_time is not None
-            and marks[path].clock == self._hub_clock.changes
-            and hub_time < marks[path].hub_time
+            if sent is not None and path in marks and _sent_before(sent, marks[path])
         }
         if stale:
             _LOGGER.debug(
@@ -2811,7 +2834,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     for key, value in normalized.items()
                     if key not in ("online", "reportAt", "lastReportedAt")
                 }
-        self._mark_fields(device.device_id, paths - stale, hub_time)
+        self._mark_fields(device.device_id, paths - stale, None, sent=sent)
         return (
             _keep_current_fields(normalized, self._states.get(device.device_id, {}), stale),
             stale,
