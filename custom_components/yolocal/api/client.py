@@ -124,11 +124,11 @@ class MessageTime(NamedTuple):
 class MqttConnection:
     """The last message of each device that an MQTT connection has brought.
 
-    It brings what the hub sends after ``opened_at`` (``monotonic()`` seconds), which
-    is long ago if not given.
+    It brings what the hub sends after ``opened_at`` (``monotonic()`` seconds). None
+    if that isn't known: then a message on it can be of any age.
     """
 
-    opened_at: float = 0.0
+    opened_at: float | None = None
     latest: dict[str, MessageTime] = field(default_factory=dict)
 
 
@@ -243,7 +243,8 @@ class HubClock:
         latest = connection.latest.get(device_id)
         copy = copy or hub_time in arrived
         message = arrived.get(hub_time) or self._place(hub_time, connection, latest)
-        opened = self.earliest_time_at(connection.opened_at)
+        opened_at = connection.opened_at
+        opened = None if opened_at is None else self.earliest_time_at(opened_at)
         if (latest is not None and message < latest) or (
             message.sent_on == self.changes and opened is not None and hub_time < opened
         ):
@@ -287,14 +288,16 @@ class HubClock:
             before = before._replace(clock=before.sent_on)
         return before
 
-    def _can_be_from_before(self, hub_time: datetime, opened_at: float) -> bool:
+    def _can_be_from_before(self, hub_time: datetime, opened_at: float | None) -> bool:
         """Return whether a message can be from before the hub's clock was last set.
 
         If so, it was sent after its connection was opened, at most ``MQTT_DELAY`` ago,
         and has a time that the clock can have shown in between. That is only checked
         if a reply had shown the hub's time.
         """
-        since = max(opened_at, monotonic() - MQTT_DELAY)
+        since = monotonic() - MQTT_DELAY
+        if opened_at is not None:
+            since = max(since, opened_at)
         if self._changed_at is None or self._changed_at < since:
             return False
         first = self.earliest_time_at(since, before=True)

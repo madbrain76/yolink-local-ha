@@ -394,6 +394,17 @@ def test_a_message_from_before_its_connection_shows_that_the_hub_clock_was_set_b
     assert clock.changes == sent.sent_on == 1
 
 
+def test_a_message_can_be_of_any_age_if_its_connection_is_not_known(monkeypatch) -> None:
+    """Also soon after the machine started, when ``monotonic()`` is still low."""
+    noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(client_module, "monotonic", lambda: 30)
+    clock = HubClock()
+    clock.note_reply(noon, 30, 30)
+    for connection in (None, MqttConnection()):
+        sent = clock.note_message("meter", noon - timedelta(minutes=2), connection)
+        assert clock.changes == sent.sent_on == 0
+
+
 def test_a_reply_under_way_while_the_hub_clock_was_set_shows_nothing(monkeypatch) -> None:
     """It can be stamped before or after that, so the next one doesn't count again."""
     noon = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
