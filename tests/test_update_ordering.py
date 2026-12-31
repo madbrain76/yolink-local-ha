@@ -1795,7 +1795,9 @@ class _Timeline:
         }.get(message, lambda: _capture(f"WaterMeterController-1/{message}.json")["mqtt_payload"])
         return payload(), self._began + timedelta(seconds=self._now + self.ahead)
 
-    def brings(self, connection: MqttConnection, *messages: tuple[dict, datetime]) -> None:
+    def brings(
+        self, connection: MqttConnection, *messages: tuple[dict, datetime | None]
+    ) -> None:
         for payload, sent_at in messages:
             _deliver(self.coordinator, payload, sent_at, connection)
 
@@ -1937,6 +1939,47 @@ def test_a_setting_changed_during_the_readback_that_shows_the_hub_clock_was_set_
 
     state = hub.coordinator.get_state("LockV2-2")["state"]
     assert state["attributes"] == {"soundLevel": 3}
+
+
+@pytest.mark.parametrize("set_back", [5, 60])
+@pytest.mark.parametrize("timed", [True, False])
+def test_a_setting_from_before_the_hub_clock_was_set_does_not_replace_a_confirmed_one(
+    monkeypatch, timed: bool, set_back: int
+) -> None:
+    """The slower connection brings it during the readback of the setting made since.
+
+    Without a time, it can't be shown to be from before that.
+    """
+    hub = _Timeline(monkeypatch, ahead=set_back)
+    hub.at(0).reply()
+    slower = hub.clock.new_connection()
+    changed = lock_v2_capture("LockV2-2", "set_attributes/07_mqtt_setAttributes.json")
+    del changed["time"]
+
+    def sends(sound_level: int) -> tuple[dict, datetime]:
+        attributes = {"attributes": {"soundLevel": sound_level}}
+        return {**changed, "data": attributes}, hub.sends("locked")[1]
+
+    hub.at(1).brings(slower, sends(1))
+    hub.at(1.5)
+    late, sent_at = sends(3)
+    hub.at(2).ahead = 0
+    hub.at(3).reply()
+
+    async def call_method(_device: Device, _method: str, _params: dict) -> dict:
+        return {}
+
+    async def get_state(_device: Device) -> dict:
+        hub.at(4.1).brings(slower, (late, sent_at if timed else None))
+        return {**LOCK_V2_GET_STATE, "attributes": {"soundLevel": 2}}
+
+    hub.at(4).coordinator._client = SimpleNamespace(
+        get_state=get_state, call_method=call_method, host="127.0.0.1"
+    )
+    asyncio.run(hub.coordinator.async_set_attributes("LockV2-2", {"soundLevel": 2}))
+
+    state = hub.coordinator.get_state("LockV2-2")["state"]
+    assert state["attributes"] == {"soundLevel": 2 if timed else 3}
 
 
 @pytest.mark.parametrize("set_back", [5, 60])

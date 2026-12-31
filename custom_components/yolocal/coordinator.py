@@ -3986,12 +3986,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         check_device = partial(
             self._check_device_is_current, device, generation, "the change was confirmed"
         )
-        asked_at = 0.0
+        asked_at, asked_on = 0.0, 0
 
         def about_to_ask() -> None:
-            nonlocal asked_at
+            nonlocal asked_at, asked_on
             check_device()
-            asked_at = monotonic()
+            asked_at, asked_on = monotonic(), self._hub_clock.changes
 
         for attempt in range(1, SETTINGS_READBACK_ATTEMPTS + 1):
             try:
@@ -4005,7 +4005,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if state is not None:
                 fresh = self._normalize_http_state(state, device)
                 if _attributes_match(fresh, attributes):
-                    self._apply_confirmed_settings(device_id, attributes, asked_at)
+                    self._apply_confirmed_settings(
+                        device_id, attributes, asked_at, asked_on
+                    )
                     return
             if attempt < SETTINGS_READBACK_ATTEMPTS:
                 await asyncio.sleep(SETTINGS_READBACK_DELAY)
@@ -4017,7 +4019,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
     def _apply_confirmed_settings(
-        self, device_id: str, attributes: dict[str, Any], asked_at: float
+        self, device_id: str, attributes: dict[str, Any], asked_at: float, asked_on: int
     ) -> None:
         """Show the settings that the reply to a read sent at ``asked_at`` confirmed.
 
@@ -4027,7 +4029,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         brought since is kept, unless the hub sent that report before this read.
         In turn, a read or MQTT report sent before this one must not revert what it
         confirmed, and one sent after it can. Reports carry the hub's time, so the
-        read is placed on the hub's clock too.
+        read is placed on the hub's clock too. That was ``asked_on`` when the read
+        was sent, and a report that is sure to be from an earlier clock is older.
         """
         hub_asked_at = self._hub_clock.earliest_time_at(asked_at)
         marks = self._field_marks.get(device_id, {})
@@ -4038,9 +4041,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             mark = marks[path]
             return not (
                 mark.dated
-                and hub_asked_at is not None
-                and mark.clock == self._hub_clock.changes
-                and mark.hub_time < hub_asked_at
+                and (
+                    mark.clock < asked_on
+                    or (
+                        hub_asked_at is not None
+                        and mark.clock == self._hub_clock.changes
+                        and mark.hub_time < hub_asked_at
+                    )
+                )
             )
 
         confirmed = {
