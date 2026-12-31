@@ -113,6 +113,7 @@ class Rig:
         self.read_state = state
         self.ahead: timedelta | None = timedelta(0)
         self.held: dict[int, asyncio.Event] = {}
+        self.stamped: set[int] = set()
         self.connected = True
         self.coordinator._client = YoLinkClient(
             "127.0.0.1", self, self, clock=self.coordinator._hub_clock
@@ -154,6 +155,8 @@ class Rig:
         await asyncio.sleep(0.003)
         if self.ahead is not None:
             body["time"] = _ms(datetime.now(UTC) + self.ahead)
+        self.stamped.add(number)
+        self.arrived.set()
         if (release := self.held.get(number)) is not None:
             await release.wait()
         return body
@@ -206,6 +209,16 @@ class Rig:
             self.arrived.clear()
             await self.arrived.wait()
         assert self.calls == list(calls)
+
+    async def answered(self, number: int) -> None:
+        """Wait until the hub has stamped its reply to a command or read.
+
+        They are numbered as in ``calls``. What the hub stamps next is later.
+        """
+        while number not in self.stamped:
+            self.arrived.clear()
+            await self.arrived.wait()
+        await asyncio.sleep(0.003)
 
     @property
     def online(self) -> bool | None:
@@ -478,7 +491,7 @@ def test_answer_wins_over_a_read_answered_before_it() -> None:
         release = rig.hold_reply(0)
         poll = asyncio.ensure_future(rig.poll())
         await rig.sent("read")
-        await asyncio.sleep(0.02)
+        await rig.answered(0)
         rig.script = [{"state": "open"}]
         await rig.entity.async_turn_on()
         release.set()
@@ -670,7 +683,7 @@ def test_late_reply_does_not_overwrite_a_newer_state(
         release = rig.hold_reply(0)
         command = asyncio.ensure_future(rig.entity.async_turn_on())
         await rig.sent("open")
-        await asyncio.sleep(0.02)
+        await rig.answered(0)
         if shown_by == "read":
             await rig.poll()
         else:
@@ -702,7 +715,6 @@ def test_answers_count_in_the_order_the_hub_sent_them(
         async def turn(name: str) -> None:
             if name == answered_last:
                 await first_answered.wait()
-                await asyncio.sleep(0.02)
 
         async def read() -> dict:
             if rig.calls.count("read") > 1:
@@ -721,9 +733,9 @@ def test_answers_count_in_the_order_the_hub_sent_them(
         await rig.sent("read")
         command = asyncio.ensure_future(rig.entity.async_turn_on())
         await rig.sent("read", "open")
-        await asyncio.sleep(0.02)
+        await rig.answered(1 if answered_last == "read" else 0)
         first_answered.set()
-        await asyncio.sleep(0.04)
+        await rig.answered(0 if answered_last == "read" else 1)
         for name in arrive:
             if name == "ON's event":
                 rig.deliver(events[0])
@@ -757,7 +769,7 @@ def test_late_reply_does_not_overwrite_a_read_that_was_answered_after_it() -> No
         release = rig.hold_reply(1)
         command = asyncio.ensure_future(rig.entity.async_turn_on())
         await rig.sent("read", "open")
-        await asyncio.sleep(0.02)
+        await rig.answered(1)
         on_answered.set()
         await poll
         release.set()
@@ -786,7 +798,7 @@ def test_late_reply_does_not_overwrite_a_command_that_was_answered_after_it() ->
         release = rig.hold_reply(1)
         second = asyncio.ensure_future(rig.entity.async_turn_off())
         await rig.sent("open", "closed")
-        await asyncio.sleep(0.02)
+        await rig.answered(1)
         off_answered.set()
         await first
         release.set()
@@ -813,7 +825,7 @@ def test_answer_is_ordered_against_the_report_that_a_read_returns(report: str) -
         release = rig.hold_reply(0)
         command = asyncio.ensure_future(rig.entity.async_turn_on())
         await rig.sent("open")
-        await asyncio.sleep(0.01)
+        await rig.answered(0)
         await rig.poll()
         release.set()
         await command
@@ -863,7 +875,7 @@ def test_read_answered_before_the_command_does_not_hide_its_result(last: str) ->
         await rig.sent("open")
         poll = asyncio.ensure_future(rig.poll())
         await rig.sent("open", "read")
-        await asyncio.sleep(0.01)
+        await rig.answered(1)
         if last == "command":
             release.set()
             await poll
@@ -1046,7 +1058,7 @@ def test_report_shows_if_the_hub_clock_was_set_back_during_a_request(method: str
             rig.poll() if method == "getState" else rig.entity.async_turn_on()
         )
         await rig.sent("read" if method == "getState" else "open")
-        await asyncio.sleep(0.02)
+        await rig.answered(0)
         rig.ahead = timedelta(0)
         await rig.coordinator._client.get_devices()
         assert rig.coordinator._hub_clock.changes == 1
@@ -1080,7 +1092,7 @@ def test_late_report_from_before_the_hub_clock_was_set_back_shows_if_it_followed
             rig.poll() if method == "getState" else rig.entity.async_turn_on()
         )
         await rig.sent("read" if method == "getState" else "open")
-        await asyncio.sleep(0.02)
+        await rig.answered(0)
         by_hand = rig.make_report("closed", age=-3600)
         rig.ahead = timedelta(0)
         await rig.coordinator._client.get_devices()
@@ -1113,7 +1125,7 @@ def test_answer_does_not_undo_what_followed_its_mqtt_event() -> None:
         rig.script, release = [on], rig.hold_reply(0)
         turn_on = asyncio.ensure_future(rig.entity.async_turn_on())
         await rig.sent("open")
-        await asyncio.sleep(0.02)
+        await rig.answered(0)
         assert rig.entity.is_on is True
         rig.report("closed", age=-5)
         assert rig.coordinator._hub_clock.changes == 0
@@ -1179,7 +1191,7 @@ def test_answer_does_not_undo_a_report_that_shows_the_hub_clock_was_set_back() -
         rig.script, rig.held[0] = [on], asyncio.Event()
         turn_on = asyncio.ensure_future(rig.entity.async_turn_on())
         await rig.sent("open")
-        await asyncio.sleep(0.02)
+        await rig.answered(0)
         assert rig.entity.is_on is True
         rig.report("closed")
         rig.held[0].set()
@@ -1551,11 +1563,12 @@ def test_command_does_not_take_the_answer_to_an_equal_one_for_its_own(
 
     async def run() -> None:
         rig = Rig(state)
-        second_done = asyncio.Event()
+        first_arrived, second_done = asyncio.Event(), asyncio.Event()
 
         async def first_on() -> Exception:
             if answered == "before the second goes out":
                 rig.report("open", event="setState")
+            first_arrived.set()
             await second_done.wait()
             return BUSY
 
@@ -1565,8 +1578,8 @@ def test_command_does_not_take_the_answer_to_an_equal_one_for_its_own(
 
         rig.script = [first_on, second_on]
         first = asyncio.ensure_future(rig.entity.async_turn_on())
-        await rig.sent("open")
-        await asyncio.sleep(0.01)
+        await first_arrived.wait()
+        await asyncio.sleep(0.003)
         await rig.entity.async_turn_on()
         second_done.set()
         if answered == "before the second goes out":
