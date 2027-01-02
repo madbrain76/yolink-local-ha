@@ -1,0 +1,95 @@
+{
+  "capture_kind": "commands",
+  "captured_at": "2026-12-27T23:39:09.178545+00:00",
+  "device_id": "Outlet-1",
+  "device_name": "Outlet-1",
+  "display_type": "Outlet",
+  "raw_type": "Outlet",
+  "steps": [
+    {
+      "mqtt_payload": {
+        "data": {
+          "loraInfo": {
+            "devNetType": "C",
+            "gatewayId": "REDACTED",
+            "gateways": 1,
+            "signal": -23
+          },
+          "state": "closed"
+        },
+        "deviceId": "Outlet-1",
+        "event": "Outlet.setState",
+        "msgid": "1798414749840",
+        "time": 1798414749840
+      },
+      "received_at": "2026-12-27T23:39:09.808921+00:00"
+    },
+    {
+      "answered_at": "2026-12-27T23:39:09.814938+00:00",
+      "request": {
+        "method": "Outlet.setState",
+        "params": {
+          "state": "closed"
+        },
+        "targetDevice": "Outlet-1",
+        "token": "REDACTED"
+      },
+      "response": {
+        "code": "000000",
+        "data": {
+          "loraInfo": {
+            "devNetType": "C",
+            "gatewayId": "REDACTED",
+            "gateways": 1,
+            "location": "REDACTED",
+            "signal": -23
+          },
+          "state": "closed"
+        },
+        "desc": "Success",
+        "method": "Outlet.setState",
+        "msgid": 1798414749848,
+        "time": 1798414749848
+      },
+      "sent_at": "2026-12-27T23:39:09.178545+00:00"
+    },
+    {
+      "answered_at": "2026-12-27T23:39:14.833422+00:00",
+      "request": {
+        "method": "Outlet.setState",
+        "params": {
+          "state": "open"
+        },
+        "targetDevice": "Outlet-1",
+        "token": "REDACTED"
+      },
+      "response": {
+        "code": "000201",
+        "data": {},
+        "desc": "Cannot connect to the device",
+        "method": "Outlet.setState",
+        "msgid": 1798414754864,
+        "time": 1798414754864
+      },
+      "sent_at": "2026-12-27T23:39:10.815575+00:00"
+    },
+    {
+      "mqtt_payload": {
+        "data": {
+          "loraInfo": {
+            "devNetType": "C",
+            "gatewayId": "REDACTED",
+            "gateways": 1,
+            "signal": -24
+          },
+          "state": "open"
+        },
+        "deviceId": "Outlet-1",
+        "event": "Outlet.setState",
+        "msgid": "1798414755386",
+        "time": 1798414755387
+      },
+      "received_at": "2026-12-27T23:39:15.355337+00:00"
+    }
+  ]
+}

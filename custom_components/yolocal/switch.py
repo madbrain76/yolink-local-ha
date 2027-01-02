@@ -20,6 +20,12 @@ from .entity import (
     refresh_when_missing,
 )
 
+# When to read a switched outlet, in seconds. Its answer to the command already
+# shows the new state; the read adds the power, which that answer leaves out. A
+# read keeps the outlet busy for about 5 s, so it waits until a next command would
+# have gone out, and until a busy outlet has answered (about 5 s).
+OUTLET_READ_DELAY = 8.0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -73,6 +79,7 @@ class YoLocalSwitch(YoLocalEntity, SwitchEntity):
         await self.coordinator.async_send_command(
             self._device.device_id,
             {"state": "open"},
+            read_delay=OUTLET_READ_DELAY,
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -80,6 +87,7 @@ class YoLocalSwitch(YoLocalEntity, SwitchEntity):
         await self.coordinator.async_send_command(
             self._device.device_id,
             {"state": "closed"},
+            read_delay=OUTLET_READ_DELAY,
         )
 
 

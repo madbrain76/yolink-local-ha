@@ -40,10 +40,16 @@ MESSAGES_KEPT = 100
 _request_listener: ContextVar[Callable[[], None] | None] = ContextVar(
     "yolocal_request_listener", default=None
 )
+_reply_listener: ContextVar[Callable[[datetime | None], None] | None] = ContextVar(
+    "yolocal_reply_listener", default=None
+)
 
 
 @contextmanager
-def notify_requests(listener: Callable[[], None]) -> Iterator[None]:
+def notify_requests(
+    listener: Callable[[], None],
+    replied: Callable[[datetime | None], None] | None = None,
+) -> Iterator[None]:
     """Call ``listener`` as each HTTP request of this context goes out.
 
     That is once the client has a token and a connection, right before it writes
@@ -51,12 +57,15 @@ def notify_requests(listener: Callable[[], None]) -> Iterator[None]:
     never calls it. One client call can send several requests, because reads are
     retried after transport errors. The caller learns when the one that was
     answered went out, and can stop a request by raising from ``listener``.
+    ``replied`` is called with the hub's time of each reply, errors included, or
+    None if it isn't known or can be from before the hub's clock was set.
     """
-    token = _request_listener.set(listener)
+    token, reply_token = _request_listener.set(listener), _reply_listener.set(replied)
     try:
         yield
     finally:
         _request_listener.reset(token)
+        _reply_listener.reset(reply_token)
 
 
 async def _announce_request(
@@ -178,14 +187,15 @@ class HubClock:
 
     def note_reply(
         self, hub_time: datetime | None, sent_at: float, received_at: float
-    ) -> None:
+    ) -> bool:
         """Learn from a reply to a request sent and answered at these local times.
 
         If the hub's clock turned out to be set while a request was under way, its
-        reply can be from before or after that, so it shows nothing.
+        reply can be from before or after that, so it shows nothing. Return whether
+        the reply's time is sure to be from the hub's clock as it is now.
         """
         if hub_time is None or (self._changed_at is not None and sent_at < self._changed_at):
-            return
+            return False
         stamp = hub_time.timestamp()
         least, most = stamp - received_at, stamp + HUB_TIME_RESOLUTION - sent_at
         if (known := self._ahead_at(received_at)) is not None:
@@ -194,6 +204,7 @@ class HubClock:
             else:
                 self._note_change(received_at)
         self._known = (least, most, received_at)
+        return True
 
     def _note_change(self, noticed_at: float) -> None:
         """Note that the hub's clock was set, some time before a local time."""
@@ -516,7 +527,10 @@ class YoLinkClient:
                 status.observe(False, started)
                 raise
 
-            self._clock.note_reply(mqtt_packet_time(result), sent_at, monotonic())
+            hub_time = mqtt_packet_time(result)
+            known = self._clock.note_reply(hub_time, sent_at, monotonic())
+            if (replied := _reply_listener.get()) is not None:
+                replied(hub_time if known else None)
             status.observe(True, started)
             status.last_response = datetime.now(UTC)
             if payload["method"] == "Home.getDeviceList" and result.get("code") == "000000":

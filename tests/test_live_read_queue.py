@@ -118,7 +118,7 @@ def test_timestamp_free_read_does_not_overwrite_a_newer_mqtt_event(monkeypatch) 
 
     async def get_state(_device: Device) -> dict[str, object]:
         if report_during_read:
-            deliver_mqtt_report(coordinator, outlet, reported_at=now, power=99)
+            deliver_mqtt_report(coordinator, outlet, power=99)
         return {"state": {"state": "open", "power": 5}}
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
@@ -296,7 +296,7 @@ def test_discovery_read_keeps_newer_mqtt_state(monkeypatch, reply: str) -> None:
         return [outlet]
 
     async def get_state(_device: Device) -> dict[str, object]:
-        deliver_mqtt_report(coordinator, outlet, reported_at=now, power=99)
+        deliver_mqtt_report(coordinator, outlet, power=99)
         if reply == "unreachable":
             raise UNREACHABLE
         if reply == "transport error":
@@ -330,7 +330,7 @@ def test_timestamp_free_command_readback_keeps_newer_mqtt_state(monkeypatch) -> 
         return {}
 
     async def get_state(_device: Device) -> dict[str, object]:
-        deliver_mqtt_report(coordinator, outlet, reported_at=now, power=99, outlet_state="close")
+        deliver_mqtt_report(coordinator, outlet, power=99, outlet_state="close")
         return {"state": {"state": "open", "power": 5}}
 
     coordinator._client = SimpleNamespace(
@@ -1612,7 +1612,7 @@ def test_transport_recovery_confirms_from_a_check_read_a_report_supersedes(
     keeps the report over the reply, which has no report time. The reply still
     shows the outlet after the command was sent, so the command is not resent.
     """
-    now, coordinator, outlet, _hub_devices, get_devices = _recovering_outlet(
+    _now, coordinator, outlet, _hub_devices, get_devices = _recovering_outlet(
         monkeypatch, {"online": True, "state": {"state": "open", "power": 754}}
     )
     commands: list[dict] = []
@@ -1624,7 +1624,7 @@ def test_transport_recovery_confirms_from_a_check_read_a_report_supersedes(
         return {}
 
     async def get_state(_device: Device) -> dict[str, object]:
-        deliver_mqtt_report(coordinator, outlet, reported_at=now, power=0, outlet_state=None)
+        deliver_mqtt_report(coordinator, outlet, power=0, outlet_state=None)
         return {"state": "close", "power": 0, "watt": 14040}
 
     coordinator._client = SimpleNamespace(

@@ -44,8 +44,12 @@ def make_device(
 def make_hub_clock(*, ahead: float = 0) -> HubClock:
     """Create a hub clock that a reply showed to be ``ahead`` seconds ahead of HA's."""
     clock = HubClock()
-    now = monotonic()
-    clock.note_reply(datetime.now(UTC) + timedelta(seconds=ahead), now, now)
+    sent_at, received_at = 0.0, 1.0
+    while received_at - sent_at > 0.0005:  # Again if a busy machine got in between.
+        sent_at = monotonic()
+        stamp = datetime.now(UTC) + timedelta(seconds=ahead)
+        received_at = monotonic()
+    clock.note_reply(stamp, sent_at, received_at)
     return clock
 
 

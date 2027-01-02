@@ -290,7 +290,12 @@ class _ReadTicket:
     (``_CommandEvidence``: only a read sent after a command can confirm it).
     ``first_sequence`` is the place of the read's first request: a read fails
     only as a whole, so anything that showed the device online since then
-    contradicts the failure (``_note_availability``).
+    contradicts the failure (``_note_availability``). ``hub_time`` is when the
+    hub answered, and ``clock`` the hub clock that time is from
+    (``HubClock.changes``). If the reply says when the device reported (``timed``),
+    they are that report's once the reply was applied. ``dropped`` is set once a new
+    command replaced the read: nothing more is sent for it, but the reply to what
+    went out counts.
     """
 
     device_id: str
@@ -298,6 +303,10 @@ class _ReadTicket:
     sent_at: float = 0.0
     sequence: int = 0
     first_sequence: int = 0
+    hub_time: datetime | None = None
+    clock: int = 0
+    timed: bool = False
+    dropped: bool = False
 
 
 class _StaleReadError(Exception):
@@ -338,6 +347,22 @@ class _CommandEvidence:
     device each keep their own. ``superseded`` is set when a
     newer command for any of the same fields starts: this one is then never sent
     again over it, and its failure says nothing about the device any more.
+
+    ``carried_out`` is stricter than ``confirmed``: the device's own reports show
+    that it did this command, and not that it was in the requested state anyway or
+    did another command for it. It is set by the device's answer to a command
+    (its ``setState`` event) if no other command for the same fields was in
+    progress (``alone``), or by a change to the command's values from others that
+    it is known to have had (``differed``). Neither counts once another command for
+    the same values went out (``contested``). A report of other values clears it.
+    Like ``confirmed``, it no longer counts once the hub's clock turns out to have
+    been set since the attempt, when that clock was ``sent_on``.
+
+    ``hub_time`` and ``clock`` say when the hub answered the attempt, as in
+    ``_ReadTicket``, and ``answered`` whether that said what the device answered.
+    ``shown`` is set once that answer is in the cache, usually from its MQTT event.
+    ``unanswered`` counts the attempts that went out and got no reply from the hub:
+    the device may have carried those out.
     """
 
     params: dict[str, Any]
@@ -346,6 +371,16 @@ class _CommandEvidence:
     confirmed: bool = False
     compared_on: int | None = None
     superseded: bool = False
+    carried_out: bool = False
+    sent_on: int = 0
+    alone: bool = False
+    differed: bool = False
+    contested: bool = False
+    hub_time: datetime | None = None
+    clock: int = 0
+    answered: bool = False
+    shown: bool = False
+    unanswered: int = 0
 
 
 # The path of one reported value, such as ("power",) or ("attributes", "autoLock").
@@ -358,9 +393,10 @@ class _FieldReport:
 
     ``sequence`` is the update's place in the coordinator's send order,
     ``timed`` whether it carried a device report time, ``hub_time`` when the hub
-    sent it, and ``clock`` the hub clock that time is from (``HubClock.changes``).
-    If that isn't sure, ``sent_on`` is the first it can be from, and ``clock`` the
-    last (``MessageTime``).
+    sent it, ``clock`` the hub clock that time is from (``HubClock.changes``), and
+    ``answer`` whether it was the device's answer to a command. If the clock isn't
+    sure, ``sent_on`` is the first it can be from, and ``clock`` the last
+    (``MessageTime``).
     """
 
     sequence: int
@@ -368,6 +404,16 @@ class _FieldReport:
     hub_time: datetime | None = None
     clock: int = 0
     sent_on: int | None = None
+    answer: bool = False
+
+
+def _sent_later(
+    one: _FieldReport | _ReadTicket, other: _ReadTicket | _CommandEvidence
+) -> bool | None:
+    """Return whether the hub sent one thing after another; None if it can't be told."""
+    if one.hub_time is None or other.hub_time is None or one.clock != other.clock:
+        return None
+    return one.hub_time > other.hub_time
 
 
 # Payload keys that are not device values reported under their own name.
@@ -714,14 +760,20 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Per device, the place in the send order of the newest thing that
         # showed it online (True) and offline (False), see _note_availability.
         self._availability: dict[str, dict[bool, int]] = {}
-        # The latest send sequence among each device's applied read replies,
-        # and among those without a report time. A reply is superseded only by
-        # the reply to a read sent after it.
+        # Each device's latest read, by send order, among those whose reply was
+        # applied, and among those of them without a report time. A reply is
+        # superseded only by the reply to a read sent after it.
         self._applied_reads: dict[str, int] = {}
         self._applied_untimed_reads: dict[str, int] = {}
+        # Per device, the read whose reply last showed each field.
+        self._field_reads: dict[str, dict[FieldPath, _ReadTicket]] = {}
         # Per device, the commands in progress and whether the device has shown
         # them (see _async_send_command_with_transport_recovery).
         self._command_evidence: dict[str, list[_CommandEvidence]] = {}
+        # The read that is to follow a device's latest command after a delay, and
+        # the devices that such a read is due for once their commands have ended.
+        self._delayed_reads: dict[str, tuple[_ReadTicket, asyncio.Task[None] | Any]] = {}
+        self._reads_due: set[str] = set()
         self._device_generations: dict[str, int] = {}
         # One order for reads and commands as they are sent and MQTT updates as
         # they are applied.
@@ -1051,7 +1103,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 and isinstance(record, dict)
                 and isinstance(record.get("at"), str)
                 and _parse_timestamp(record["at"]) is not None
-                and record.get("source") in {"reportAt", "mqtt_event", "getState"}
+                and record.get("source")
+                in {"reportAt", "mqtt_event", "getState", "setState"}
             }
 
         contact_events = stored.get("contact_events")
@@ -1607,7 +1660,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         reply and an update that both carry report times are ordered by them
         (``_is_older_report``), so such an update doesn't hold back a reply that
         got this far. Any other update that arrived after the request went out
-        counts as newer, since the reply can't be shown to be.
+        counts as newer, unless the reply has no report time and
+        ``_outlet_read_is_later`` shows that it is the newer one. An outlet's
+        answer to a command sent before the read is newer if the hub sent it
+        later.
         """
         reported_at = _parse_timestamp(incoming.get("reportAt"))
         clock = (
@@ -1624,6 +1680,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     since = report.hub_time - reported_at
                     if abs(since) > SAME_REPORT:
                         return since > timedelta(0)
+            elif _sent_later(report, ticket):
+                return True
+            elif report.clock == ticket.clock and self._outlet_read_is_later(ticket, report):
+                return False
             return report.sequence > ticket.sequence
 
         reports = self._field_reports.get(ticket.device_id, {})
@@ -1968,6 +2028,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         read: _ReadTicket | None = None,
         sent: MessageTime | None = None,
         brought: Iterable[FieldPath] = (),
+        sequence: int | None = None,
+        answer: bool = False,
     ) -> None:
         """Record the device payload behind the state that was just stored.
 
@@ -1977,26 +2039,42 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         (see ``_drop_overtaken_fields``) as newer than any reply still in flight, and
         the device as online unless it says otherwise. A read reply (``read``) is
         recorded by its read's send order instead, since it supersedes only
-        replies to reads sent before it. The coordinator's own changes (an offline
-        mark, a placeholder) are never recorded, and MQTT getState echoes never
-        get here (see ``_on_device_event``).
+        replies to reads sent before it. An outlet's ``answer`` to a command counts
+        like an MQTT update. Its HTTP copy keeps its place in the send order
+        (``sequence``).
+        The coordinator's own changes (an offline mark, a placeholder) are never
+        recorded, and MQTT getState echoes never get here (see
+        ``_on_device_event``).
         """
-        timed = _parse_timestamp(payload.get("reportAt")) is not None
+        reported_at = _parse_timestamp(payload.get("reportAt"))
+        timed = reported_at is not None
         if read is not None:
+            if reported_at is not None:
+                read.timed, read.hub_time = True, reported_at
+                read.clock = self._report_clock(device_id, reported_at)
             for applied in (
                 (self._applied_reads,)
                 if timed
                 else (self._applied_reads, self._applied_untimed_reads)
             ):
                 applied[device_id] = max(applied.get(device_id, 0), read.sequence)
+            self._field_reads.setdefault(device_id, {}).update(
+                dict.fromkeys(_reported_fields(payload), read)
+            )
             return
-        sequence = next(self._send_order)
         sent_on, hub_time, clock = sent or (None, None, self._hub_clock.changes)
-        report = _FieldReport(sequence, timed, hub_time, clock, sent_on)
+        if sequence is None:
+            sequence = next(self._send_order)
+        else:
+            sent_on = None  # It didn't come over MQTT (see _sent_before).
+        report = _FieldReport(sequence, timed, hub_time, clock, sent_on, answer)
         self._field_reports.setdefault(device_id, {}).update(
             dict.fromkeys(brought, report)
         )
         self._note_availability(device_id, payload.get("online") is not False, sequence)
+        for evidence in self._command_evidence.get(device_id, ()) if answer else ():
+            if evidence.alone and self._state_matches_command(payload, evidence.params):
+                evidence.shown = True
 
     def _note_command_evidence(
         self,
@@ -2005,6 +2083,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         *,
         read: _ReadTicket | None = None,
         sent: MessageTime | None = None,
+        answer: bool = False,
     ) -> None:
         """Give an update that was just applied to the commands waiting for evidence.
 
@@ -2026,6 +2105,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         hub's clock was set (``_is_confirmed``). If a later report shows other
         values, the device changed after carrying it out, and sending the command
         again would undo that change.
+
+        MQTT reports from after the attempt also show whether the device carried
+        the command out (``_CommandEvidence.carried_out``); ``answer`` marks the
+        device's answer to a setState.
         """
         reported_at = _parse_timestamp(payload.get("reportAt")) or (sent and sent.at)
         if reported_at is not None:
@@ -2042,6 +2125,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 reported_at, evidence.sent_at
             ):
                 continue
+            if read is None and self._reports_command_fields(payload, evidence.params):
+                shown = self._state_matches_command(payload, evidence.params)
+                evidence.carried_out = shown and (
+                    evidence.carried_out
+                    or (
+                        not evidence.contested
+                        and (evidence.differed or (answer and evidence.alone))
+                    )
+                )
+                evidence.differed = evidence.differed or not shown
             if self._state_matches_command(
                 payload, evidence.params
             ) and self._state_matches_command(current, evidence.params):
@@ -2087,8 +2180,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return await send()
 
     def _check_ticket(self, ticket: _ReadTicket) -> None:
-        """Raise _StaleReadError if the device left or came back, or YoLink is stopping."""
-        if not self._ticket_is_current(ticket):
+        """Raise _StaleReadError if a read must not be sent any more.
+
+        Its device left or came back, YoLink is stopping, or a new command
+        replaced the read.
+        """
+        if ticket.dropped or not self._ticket_is_current(ticket):
             raise _StaleReadError(ticket.device_id)
 
     def _stamp_ticket(self, ticket: _ReadTicket) -> None:
@@ -2099,6 +2196,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         self._check_ticket(ticket)
         ticket.sent_at = monotonic()
+        ticket.hub_time, ticket.clock = None, self._hub_clock.changes
         ticket.sequence = next(self._send_order)
         ticket.first_sequence = ticket.first_sequence or ticket.sequence
 
@@ -2208,12 +2306,17 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         transport retries: an update that arrived before the request that was
         answered is older than the reply.
         """
+
+        def replied(hub_time: datetime | None) -> None:
+            if hub_time is not None:
+                ticket.hub_time, ticket.clock = hub_time, self._hub_clock.changes
+
         for attempt in range(1, attempts + 1):
             try:
                 if ticket is None:
                     return await self._client.get_state(device)
                 self._check_ticket(ticket)
-                with notify_requests(lambda: self._stamp_ticket(ticket)):
+                with notify_requests(lambda: self._stamp_ticket(ticket), replied):
                     return await self._client.get_state(device)
             except ApiError as err:
                 if err.code != TRANSIENT_DEVICE_UNREACHABLE:
@@ -2252,8 +2355,17 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         Each attempt starts ``evidence`` afresh as it goes out: what was seen
         before that says nothing about whether it reached the device. One that
         never goes out, for want of a connection, leaves it to the attempt before.
+
+        An outlet that is still busy with its previous exchange gets a command
+        late: the hub gives up with 000201 after 4 s, and the outlet carries the
+        command out and reports it half a second later (captured in
+        ``Outlet-1/http_set_state_busy.json``). So an outlet's 000201 is judged
+        after the pause. If the outlet's reports show by then that it carried the
+        command out, that is a success, and sending the command again would only
+        keep the outlet busy.
         """
         device_id = device.device_id
+        outlet = device.device_type == "Outlet"
         first_sent = 0
         last_error: ApiError | None = None
 
@@ -2268,12 +2380,36 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 raise _CommandDroppedError(f"{device.name} already shows the change")
             evidence.after = next(self._send_order)
             evidence.sent_at = monotonic()
-            evidence.confirmed = False
+            evidence.confirmed = evidence.carried_out = evidence.shown = False
+            evidence.sent_on = evidence.clock = self._hub_clock.changes
+            evidence.hub_time = None
+            others = [
+                other
+                for other in self._command_evidence.get(device_id, ())
+                if other is not evidence and other.params.keys() & params.keys()
+            ]
+            evidence.alone = not others
+            for other in others:
+                if other.params == params:  # From now on, it shows what this one does.
+                    other.contested = True
+            # Another command's report may be missing from the cache yet.
+            cached = self._states.get(device_id, {})
+            evidence.differed = (
+                evidence.alone
+                and self._reports_command_fields(cached, params)
+                and not self._state_matches_command(cached, params)
+            )
             first_sent = first_sent or evidence.after
+            evidence.unanswered += 1
+
+        def replied(hub_time: datetime | None) -> None:
+            if hub_time is not None:
+                evidence.hub_time, evidence.clock = hub_time, self._hub_clock.changes
+            evidence.unanswered -= 1
 
         for attempt in range(1, attempts + 1):
             try:
-                with notify_requests(about_to_send):
+                with notify_requests(about_to_send, replied):
                     result = await self._client.set_state(device, params)
             except _CommandDroppedError as err:
                 raise last_error or err from None
@@ -2281,8 +2417,15 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 if err.code != TRANSIENT_DEVICE_UNREACHABLE:
                     raise
                 last_error = err
-                if attempt < attempts:
+                if attempt < attempts or outlet:
                     await asyncio.sleep(1)
+                if (
+                    outlet
+                    and evidence.carried_out
+                    and evidence.sent_on == self._hub_clock.changes
+                ):
+                    self._note_write_succeeded(device_id, generation, evidence.after)
+                    return {}
                 if evidence.superseded or not self._device_is_current(
                     device_id, generation
                 ):
@@ -2295,9 +2438,97 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         {**self._states.get(device_id, {}), "online": False},
                     )
                 raise
+            if outlet and self._device_is_current(device_id, generation):
+                self._apply_outlet_answer(device, evidence, result or {})
             self._note_write_succeeded(device_id, generation, evidence.after)
             return result
         raise RuntimeError("Failed to set device state")
+
+    def _apply_outlet_answer(
+        self, device: Device, evidence: _CommandEvidence, reply: dict[str, Any]
+    ) -> None:
+        """Show the state an outlet answered a command with.
+
+        The hub passes the outlet's answer on twice, a few milliseconds apart: as
+        an MQTT event and as the reply to setState. Taking it from the reply too
+        means that the new state is there when the action returns. It is recorded
+        with the hub's time, so an MQTT report from before it changes nothing.
+        """
+        device_id = device.device_id
+        evidence.answered = self._reports_command_fields(reply, evidence.params)
+        if not evidence.answered or self._answer_is_outdated(device_id, evidence):
+            return
+        answer = {
+            "state": {
+                key: self._state_command_value(reply, key) for key in evidence.params
+            }
+        }
+        hub_time = evidence.hub_time or self._earliest_answer(evidence)
+        sent = hub_time and MessageTime(evidence.clock, hub_time, evidence.clock)
+        sequence = evidence.after
+        report = self._field_reports.get(device_id, {}).get(("state",))
+        if report is not None and report.sequence > sequence:
+            # Most often the MQTT event of this answer, which was contact already.
+            sequence = report.sequence
+        else:
+            self._record_contact(device_id, dt_util.utcnow(), "setState")
+        current = self._states.get(device_id, {})
+        merged = self._apply_contact_record(
+            device_id, self._merge_state_payload(current, answer)
+        )
+        if merged != current:
+            self._update_device_state(device_id, merged)
+        self._note_reported(
+            device_id,
+            answer,
+            sent=sent,
+            brought=_reported_fields(answer),
+            sequence=sequence,
+            answer=True,
+        )
+        # The MQTT event says the same to the other commands in progress, but may
+        # arrive after this and then no longer count.
+        self._note_command_evidence(device_id, answer, sent=sent, answer=True)
+
+    def _earliest_answer(self, request: _ReadTicket | _CommandEvidence) -> datetime | None:
+        """Return the earliest time the hub can have answered a request, on its ``clock``."""
+        return self._hub_clock.earliest_time_at(
+            request.sent_at, before=request.clock < self._hub_clock.changes
+        )
+
+    def _answer_is_outdated(self, device_id: str, evidence: _CommandEvidence) -> bool:
+        """Return whether the state is newer than an outlet's answer already.
+
+        So it is if the answer's MQTT event came first: what has changed the state
+        since then was newer than that. Otherwise it is if the hub sent the reply to
+        a read, an MQTT report or the answer to another command later. Once a newer
+        command has started, any report since this one was sent counts, because it
+        can be that command's. If the times can't be compared, a read sent after the
+        command counts as newer, and so does a report that is sure to be from after
+        it, unless it can be an earlier command's.
+        """
+        if evidence.shown:
+            return True
+        read = self._field_reads.get(device_id, {}).get(("state",))
+        if read is not None:
+            later = _sent_later(read, evidence)
+            if later or (later is None and read.sequence > evidence.after):
+                return True
+        report = self._field_reports.get(device_id, {}).get(("state",))
+        if report is None:
+            return False
+        if report.sequence <= evidence.after:
+            # The answer to an earlier command, which the hub may have sent later.
+            return bool(_sent_later(report, evidence))
+        if evidence.superseded:
+            return True
+        if (later := _sent_later(report, evidence)) is not None:
+            return later
+        return (
+            evidence.alone
+            and report.hub_time is not None
+            and self._hub_clock.shows_since(report.hub_time, evidence.sent_at)
+        )
 
     def _note_write_succeeded(
         self, device_id: str, generation: int, sequence: int
@@ -2341,6 +2572,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self,
         device: Device,
         params: dict[str, Any],
+        evidence: _CommandEvidence | None = None,
     ) -> dict[str, Any]:
         """Send a command, recovering one ambiguous transport failure.
 
@@ -2355,7 +2587,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         device_id = device.device_id
         generation = self._device_generations.get(device_id, 0)
-        evidence = _CommandEvidence(params)
+        evidence = evidence or _CommandEvidence(params)
         pending = self._command_evidence.setdefault(device_id, [])
         for older in pending:
             if older.params.keys() & params.keys():
@@ -2420,6 +2652,17 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 if not pending:
                     del self._command_evidence[device_id]
 
+    def _reports_command_fields(
+        self, state: dict[str, Any], params: dict[str, Any]
+    ) -> bool:
+        """Return True when a state says what each field of a command is now.
+
+        An outlet's power report has a ``state`` block but no switch position.
+        """
+        nested = state.get("state")
+        fields = nested if isinstance(nested, dict) else state
+        return all(fields.get(key) is not None for key in params)
+
     def _state_matches_command(
         self,
         state: dict[str, Any],
@@ -2466,6 +2709,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._state_refresh_task.cancel()
             self._state_refresh_task = None
         await self._async_stop_live_lane()
+        for device_id in list(self._delayed_reads):
+            self._cancel_delayed_read(device_id)
         if self._contact_store_enabled:
             await self._contact_store.async_save(self._contact_store_data())
         if self._reconnect_task:
@@ -2712,6 +2957,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             _LOGGER.debug("Ignoring older MQTT report for %s", device_id)
             return
         read_echo = event.event.endswith(".getState")
+        answer = event.event.endswith(".setState")
         stale_fields: set[str] = set()
         cached_read = False
         brought: set[FieldPath] = set()
@@ -2721,7 +2967,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             )
         else:
             normalized_event, brought = self._drop_overtaken_fields(
-                device, normalized_event, sent
+                device, normalized_event, sent, answer=answer
             )
             if read_echo:
                 # Only the values count, as for a LockV2. The read may have been
@@ -2778,30 +3024,48 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 # HTTP reply to the same read. Like a read, it supersedes no
                 # reply in flight; the HTTP reply, not the echo, is what can
                 # confirm a command (LockV2 echoes are state_only above).
-                self._note_reported(device_id, normalized_event, sent=sent, brought=brought)
-                self._note_command_evidence(device_id, normalized_event, sent=sent)
+                self._note_reported(
+                    device_id, normalized_event, sent=sent, brought=brought, answer=answer
+                )
+                self._note_command_evidence(
+                    device_id, normalized_event, sent=sent, answer=answer
+                )
             self._dispatch_device_event(device, event.event, event_data)
 
     def _drop_overtaken_fields(
-        self, device: Device, update: dict[str, Any], sent: MessageTime | None
+        self,
+        device: Device,
+        update: dict[str, Any],
+        sent: MessageTime | None,
+        *,
+        answer: bool = False,
     ) -> tuple[dict[str, Any], set[FieldPath]]:
         """Return the part of an MQTT update to apply, and the fields it brings.
 
         With a connection to each of the hub's addresses, updates can arrive in
         another order than the hub ``sent`` them. A setting that an update sent later
-        has reported already keeps its value (``_sent_before``). Everything but
-        settings always applies as it arrives, so that no doubt about the hub's clock
-        can hold back a leak alert. A LockV2 has its own ordering
+        has reported already keeps its value (``_sent_before``). So does an outlet's
+        state, which its answers to commands also report, and everything that the
+        reply to a later read of an outlet showed (see ``_outlet_read_is_later``).
+        Everything else always applies as it arrives, so that no doubt about the hub's
+        clock can hold back a leak alert. A LockV2 has its own ordering
         (``_order_lock_event``).
         """
         fields = _reported_fields(update)
         if sent is None:
             return update, fields
         device_id = device.device_id
+        arriving = _FieldReport(0, False, sent.at, sent.clock, sent.sent_on, answer)
+        outlet = device.device_type == "Outlet"
         newer = {
             path
+            for path, read in self._field_reads.get(device_id, {}).items()
+            if self._outlet_read_is_later(read, arriving)
+        } | {
+            path
             for path, report in self._field_reports.get(device_id, {}).items()
-            if path[0] == "attributes" and _sent_before(sent, report)
+            if (path[0] == "attributes" or (outlet and path == ("state",)))
+            and _sent_before(sent, report)
         }
         if not newer:
             return update, fields
@@ -2813,6 +3077,26 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         kept = _without_fields(update, self._states.get(device_id, {}), newer)
         brought = {path for path in fields if not _touches(path, newer)}
         return kept, brought & _reported_fields(kept)
+
+    def _outlet_read_is_later(self, read: _ReadTicket, report: _FieldReport) -> bool:
+        """Return whether a read's reply replaces what an outlet reported over MQTT.
+
+        An outlet itself answers a read, so nothing it reported before the read
+        went out is newer than the reply. What it reports during the read can be
+        from after it answered. That is only known for its answer to a command,
+        which is ordered against its answer to the read by when the hub sent them.
+        For other devices, and in a reply with a report time, the hub can answer
+        from an older report. Of an outlet, that time then counts. A report that is
+        sure to be from before the hub's clock was set is older than a reply since.
+        """
+        device = self._devices.get(read.device_id)
+        if device is None or device.device_type != "Outlet" or report.hub_time is None:
+            return False
+        answered_at = read.hub_time if report.answer or read.timed else None
+        answered_at = answered_at or self._earliest_answer(read)
+        return answered_at is not None and (
+            (report.clock, report.hub_time) < (read.clock, answered_at)
+        )
 
     def _order_lock_event(
         self,
@@ -3759,9 +4043,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._battery_settled.discard(device_id)
         self._applied_reads.pop(device_id, None)
         self._applied_untimed_reads.pop(device_id, None)
+        self._field_reads.pop(device_id, None)
         # A command still recovering for the old device must not take the
         # replacement's updates as evidence (it stops on the generation anyway).
         self._command_evidence.pop(device_id, None)
+        self._cancel_delayed_read(device_id)
+        self._reads_due.discard(device_id)
         self._device_generations[device_id] = self._device_generations.get(device_id, 0) + 1
 
     def settled_meter_volume(
@@ -4097,24 +4384,107 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         return await self._async_call_method(device, generation, "userManagement", params)
 
     async def async_send_command(
-        self, device_id: str, params: dict[str, Any]
+        self, device_id: str, params: dict[str, Any], *, read_delay: float | None = None
     ) -> dict[str, Any]:
-        """Send a command to a device and refresh its authoritative state."""
+        """Send a command to a device and refresh its authoritative state.
+
+        With ``read_delay`` this returns once the command is done, and the device
+        is read that many seconds later. Another command before then postpones
+        the read. It is also read at once, as without ``read_delay``, if the hub
+        accepted the latest command without the device's answer, or if the device
+        shows other values by then.
+        """
         device = self._devices.get(device_id)
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
         # Taken before the first setState: the follow-up read stays with the
         # device the command was for, even if it is removed and added again.
         generation = self._device_generations.get(device_id, 0)
-        result = await self._async_send_command_with_transport_recovery(device, params)
+        if read_delay is None:
+            result = await self._async_send_command_with_transport_recovery(device, params)
+            await self._async_read_back(device, _ReadTicket(device_id, generation))
+            return result
+        if self._cancel_delayed_read(device_id, if_sent=False):
+            self._reads_due.add(device_id)
+        evidence = _CommandEvidence(params)
+        try:
+            result = await self._async_send_command_with_transport_recovery(
+                device, params, evidence
+            )
+        except BaseException:
+            # If it was refused or never sent, only a read that it postponed is due.
+            if evidence.unanswered:
+                self._reads_due.add(device_id)
+            raise
+        else:
+            self._reads_due.add(device_id)
+            if not (
+                evidence.superseded
+                or device_id in self._command_evidence
+                or (
+                    (evidence.answered or self._is_confirmed(evidence))
+                    and self._state_matches_command(
+                        self._states.get(device_id, {}), params
+                    )
+                )
+            ):
+                await self._async_read_back(device, _ReadTicket(device_id, generation))
+            return result
+        finally:
+            self._start_delayed_read(device, generation, read_delay)
+
+    def _start_delayed_read(self, device: Device, generation: int, delay: float) -> None:
+        """Schedule the read due for a device, unless a command is still in progress.
+
+        That one starts the read when it ends.
+        """
+        device_id = device.device_id
+        if device_id not in self._reads_due or device_id in self._command_evidence:
+            return
+        self._reads_due.discard(device_id)
+        if not self._device_is_current(device_id, generation):
+            return
         ticket = _ReadTicket(device_id, generation)
+        task = self._create_background_task(
+            self._async_read_back_later(device, ticket, delay), "yolocal_delayed_read"
+        )
+        self._delayed_reads[device_id] = ticket, task
+
+    def _cancel_delayed_read(self, device_id: str, *, if_sent: bool = True) -> bool:
+        """Drop the read that was to follow a device's latest command, if any.
+
+        A request that has gone out keeps the hub busy whether or not anyone waits
+        for the reply. So with ``if_sent=False`` it may finish, but is not retried.
+        """
+        if device_id not in self._delayed_reads:
+            return False
+        ticket, task = self._delayed_reads.pop(device_id)
+        ticket.dropped = True
+        if if_sent or not ticket.sequence:
+            task.cancel()
+        return True
+
+    async def _async_read_back_later(
+        self, device: Device, ticket: _ReadTicket, delay: float
+    ) -> None:
+        """Read a commanded device once it has settled."""
+        try:
+            await asyncio.sleep(delay)
+            await self._async_read_back(device, ticket)
+        finally:
+            if self._delayed_reads.get(ticket.device_id, (None,))[0] is ticket:
+                del self._delayed_reads[ticket.device_id]
+
+    async def _async_read_back(self, device: Device, ticket: _ReadTicket) -> None:
+        """Read a commanded device, if its ticket is still current by then."""
         try:
             state = await self._async_read_state(device, ticket)
             if state is not None:
                 self._apply_command_readback(device, ticket, state)
         except _StaleReadError:
             _LOGGER.debug(
-                "Skipped the follow-up read for %s: it left the hub or YoLink is stopping",
+                "Skipped the follow-up read for %s: it left the hub, YoLink is "
+                "stopping or a new command was given",
                 device.name,
             )
         except Exception:
@@ -4123,7 +4493,6 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 device.name,
                 exc_info=True,
             )
-        return result
 
 
 async def create_coordinator(
