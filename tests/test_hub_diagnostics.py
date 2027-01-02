@@ -186,3 +186,18 @@ def test_hub_entities_expose_both_endpoints_and_device_availability():
     assert binary["Primary MQTT connectivity"].is_on is False
     assert binary["Secondary MQTT connectivity"].is_on is True
     assert all(entity.available for entity in binary.values())
+
+
+def test_available_devices_follow_the_saved_contact_until_a_payload_arrives():
+    """After a restart the count and the entities agree about a device not read yet."""
+    coordinator = make_coordinator()
+    now = datetime.now(UTC)
+    for device_id, hours in (("recent", 1), ("silent", 13)):
+        coordinator._devices[device_id] = make_device(device_id=device_id)
+        coordinator._contacts[device_id] = {
+            "at": (now - timedelta(hours=hours)).isoformat(),
+            "source": "reportAt",
+        }
+    entities = [YoLocalEntity(coordinator, d) for d in coordinator.devices.values()]
+    assert [entity.available for entity in entities] == [True, False]
+    assert coordinator.hub_available_devices == 1

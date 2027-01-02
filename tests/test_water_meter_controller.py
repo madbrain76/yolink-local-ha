@@ -14,7 +14,12 @@ from types import SimpleNamespace
 import pytest
 from homeassistant.const import UnitOfVolume
 from homeassistant.helpers import entity_registry as er
-from yolink_test_helpers import make_coordinator, make_device, make_device_id
+from yolink_test_helpers import (
+    make_coordinator,
+    make_device,
+    make_device_id,
+    refresh_states,
+)
 
 from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
@@ -92,7 +97,16 @@ def _replay_flowsmart_report(coordinator, monkeypatch, name: str) -> None:
     now = datetime.fromisoformat(capture["captured_at"]).astimezone(UTC)
     monkeypatch.setattr("custom_components.yolocal.coordinator.dt_util.utcnow", lambda: now)
     monkeypatch.setattr("custom_components.yolocal.coordinator.monotonic", lambda: now.timestamp())
-    coordinator._on_device_event(DeviceEvent.from_payload(capture["mqtt_payload"]))
+    payload = capture["mqtt_payload"]
+    if payload["event"].endswith(".getState"):
+        # The baseline is a read echo, which the coordinator ignores: it takes
+        # the same data from the HTTP reply.
+        device = coordinator._devices[payload["deviceId"]]
+        assert coordinator._apply_command_readback(
+            device, coordinator._queue_read(device.device_id), payload["data"]
+        )
+        return
+    coordinator._on_device_event(DeviceEvent.from_payload(payload))
 
 
 def test_ys5018_flow_reports_replay(monkeypatch) -> None:
@@ -345,6 +359,7 @@ def test_ys5018_retires_daily_usage_count_row() -> None:
             config_entry_id="entry",
         )
 
+    coordinator._battery_settled.update(coordinator._devices)  # Read once already.
     asyncio.run(async_setup_sensor_entry(hass, entry, lambda _entities: None))
 
     assert "sensor.flowsmart_daily_usage_count" not in registry.entities
@@ -491,6 +506,7 @@ def test_daily_usage_count_retirement_needs_an_identified_ys5018_and_the_sensor_
                 config_entry_id="entry",
             )
 
+    coordinator._battery_settled.update(coordinator._devices)  # Read once already.
     asyncio.run(async_setup_sensor_entry(hass, entry, lambda _entities: None))
 
     assert "sensor.flowsmart_daily_usage_count" not in registry.entities
@@ -718,7 +734,7 @@ def test_water_meter_controller_000201_forces_offline_until_new_report() -> None
         if isinstance(entity, YoLocalWaterMeterReadingSensor) and entity._key == "meter"
     )
     battery = YoLocalBatterySensor(coordinator, device)
-    refreshed = asyncio.run(coordinator._async_update_data())
+    refreshed = asyncio.run(refresh_states(coordinator))
     assert refreshed[device.device_id]["online"] is False
     assert meter.available is False
     assert round(meter.native_value, 2) == 32246.62
@@ -767,7 +783,7 @@ def test_water_meter_http_snapshot_does_not_extend_inferred_contact() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
-    asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     state = coordinator.get_state(device.device_id)
     assert state["lastContactAt"] == old_contact
@@ -1517,7 +1533,7 @@ def test_cached_getstate_reply_restores_meter_and_valve_after_a_restart() -> Non
         return capture["response"]["data"]
 
     coordinator._client = SimpleNamespace(get_state=get_state)
-    coordinator._states = asyncio.run(coordinator._async_update_data())
+    asyncio.run(refresh_states(coordinator))
 
     assert readings["meter"].native_value == 354419 * 1117 / 100000
     assert readings["dailyUsage_amount"].native_value == 0

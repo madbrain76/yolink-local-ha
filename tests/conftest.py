@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -193,6 +194,9 @@ def _install_homeassistant_stubs() -> None:
             self.data = data
             self.last_update_success = True
             self.last_exception = None
+            self.async_update_listeners()
+
+        def async_update_listeners(self):
             for listener in list(self._listeners):
                 listener()
 
@@ -858,8 +862,15 @@ def _install_runtime_dependency_stubs() -> None:
     aiohttp = ModuleType("aiohttp")
 
     class ClientSession:
+        def __init__(self, *, trace_configs: Iterable[object] = ()) -> None:
+            self.trace_configs = list(trace_configs)
+
         async def close(self) -> None:
             return None
+
+    class TraceConfig:
+        def __init__(self) -> None:
+            self.on_request_headers_sent: list[object] = []
 
     class ClientError(Exception):
         """Minimal aiohttp error stub."""
@@ -867,9 +878,14 @@ def _install_runtime_dependency_stubs() -> None:
     class ClientConnectionError(ClientError):
         """Minimal aiohttp connection error stub."""
 
+    class ClientConnectorError(ClientConnectionError):
+        """No connection could be made."""
+
     aiohttp.ClientSession = ClientSession
+    aiohttp.TraceConfig = TraceConfig
     aiohttp.ClientError = ClientError
     aiohttp.ClientConnectionError = ClientConnectionError
+    aiohttp.ClientConnectorError = ClientConnectorError
     sys.modules["aiohttp"] = aiohttp
 
     paho = ModuleType("paho")
