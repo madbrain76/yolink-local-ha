@@ -37,6 +37,11 @@ DEVICE_TYPE_TO_OFF_STATE = {
     "LeakSensor": "normal",
 }
 
+# In Water Exhausted Monitor mode (sensorMode "WaterPeak") a YS7904-UC reports
+# "full" with water present and "dry" without, instead of "alert" and "normal"
+# (captures/devices/LeakSensor-2).
+LEAK_STATE_ALIASES = {"full": "alert", "dry": "normal"}
+
 # WaterMeterController alarm flags differ by model. The YS5018-UC set comes from
 # captures/devices/WaterMeterController-2; other models keep the YS5009-UC set.
 WATER_METER_ALARMS: tuple[tuple[str, str], ...] = (
@@ -198,6 +203,8 @@ class YoLocalBinarySensor(YoLocalEntity, BinarySensorEntity):
             # Nothing reported yet. The fallback then finds the nested block
             # itself, which must not read as closed or dry.
             return None
+        if self._device.device_type == "LeakSensor":
+            sensor_state = LEAK_STATE_ALIASES.get(sensor_state, sensor_state)
         if sensor_state == self._on_state:
             return True
         if self._off_state is not None and sensor_state != self._off_state:
