@@ -38,7 +38,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 |-------------|-------------|----------|----------------------|
 | DoorSensor | Binary Sensor | Open/closed state, battery | YS7704-UC
 | GarageDoor | Button | Toggle (pulses the opener relay; no door position) | YS4906-UC
-| LeakSensor | Binary Sensor | Leak detected, battery | YS7903-UC
+| LeakSensor | Binary Sensor | Leak detected, battery | YS7903-UC, YS7904-UC
 | LockV2 | Lock, Event, Binary Sensor, Number, Select, Switch, Sensor | Lock/unlock with who operated it, activity events, doorbell (YS7616-UC only), built-in door sensor (YS7618-UC only), lock settings, user and PIN management actions, battery | YS7618-UC, YS7616-UC |
 | Manipulator | Valve, Sensor | Open/closed control, battery | YS4909-UC
 | MotionSensor | Binary Sensor | Motion detected, battery | YS7804-UC
@@ -60,7 +60,7 @@ This project includes additional entities and diagnostics, not available in the 
 - DoorSensor: `Alert interval`, `Delay`, `Open remind delay`
 - LockV2: `Activity` and `Doorbell` events, `Door` (models with a door sensor), `Auto-lock delay`, `Sound level`, `Door handing`, `Set button`, `Open remind delay`
 - LeakSensor: `Detector error`, `Device temperature`, `Freeze error`, `Reminder`
-  - The sensor itself reads `alert` as wet and `normal` as dry, the two states captured from a real one. Any other state shows as unknown; please open an issue with a capture if yours reports one.
+  - The sensor itself reads `alert` as wet and `normal` as dry. A YS7904-UC set to "Water Exhausted Monitor" in the YoLink app sends `full` with water present and `dry` without, which also read as wet and dry. All four states were captured from real sensors. Any other state shows as unknown; please open an issue with a capture if yours reports one.
 - MotionSensor : `Alert interval`, `Device temperature`, `LED alarm`, `No-motion delay`, `Sensitivity`
 - Outlet: `Power`, `Energy`
 - TempSensor : `Continuous alert interval`, `High humidity` (bug), `High temperature`, `Low humidity` (bug), `Low temperature`, `Temperature correction`
