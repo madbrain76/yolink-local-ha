@@ -52,8 +52,8 @@ def test_only_the_leak_alarm_is_a_moisture_sensor() -> None:
         assert entity._attr_entity_category == EntityCategory.DIAGNOSTIC
 
 
-def _leak_capture(name: str) -> dict:
-    return json.loads((CAPTURES / "LeakSensor-1" / name).read_text())
+def _leak_capture(name: str, device: str = "LeakSensor-1") -> dict:
+    return json.loads((CAPTURES / device / name).read_text())
 
 
 @pytest.mark.parametrize(
@@ -74,7 +74,26 @@ def test_captured_leak_reports_are_wet_or_dry(name, wet) -> None:
     assert YoLocalBinarySensor(_coordinator_with(device, read), device).is_on is wet
 
 
-@pytest.mark.parametrize("state", ["full", "dry", "", "ALERT", "error", None, 0, False, []])
+@pytest.mark.parametrize(
+    ("name", "wet"), [("mqtt_0001.json", False), ("mqtt_0002.json", True)]
+)
+def test_captured_water_exhausted_monitor_reports_are_wet_or_dry(name, wet) -> None:
+    """In WaterPeak mode a real sensor sends "full" with water present and "dry" without."""
+    report = _leak_capture(name, "LeakSensor-2")["mqtt_payload"]
+    device = make_device(device_type="LeakSensor")
+    initial = _leak_capture("http_initial.json", "LeakSensor-2")["response"]["data"]
+    coordinator = _coordinator_with(device, initial)
+    sensor = YoLocalBinarySensor(coordinator, device)
+    assert sensor.is_on is True
+    coordinator._states[device.device_id] = coordinator._merge_device_state(
+        device.device_id, report["data"]
+    )
+    assert sensor.is_on is wet
+    read = _leak_capture(f"http_after_{name}", "LeakSensor-2")["response"]["data"]
+    assert YoLocalBinarySensor(_coordinator_with(device, read), device).is_on is wet
+
+
+@pytest.mark.parametrize("state", ["", "ALERT", "error", None, 0, False, []])
 def test_unrecognized_leak_state_is_unknown_not_dry(state) -> None:
     """Only the captured dry state reads as dry."""
     device = make_device(device_type="LeakSensor")

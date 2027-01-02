@@ -1,0 +1,36 @@
+{
+  "captured_at": "2027-01-02T03:52:33.351206+00:00",
+  "device_id": "LeakSensor-2",
+  "device_name": "LeakSensor-2",
+  "display_type": "LeakSensor",
+  "env_name": "YOLINK_LEAK_7904_SERIAL",
+  "mqtt_payload": {
+    "data": {
+      "alarmState": {
+        "detectorError": false,
+        "freezeError": false,
+        "reminder": false,
+        "stayError": false
+      },
+      "battery": 3,
+      "beep": false,
+      "devTemperature": 24,
+      "loraInfo": {
+        "devNetType": "A",
+        "gatewayId": "",
+        "gateways": 1,
+        "signal": 0
+      },
+      "sensorMode": "WaterPeak",
+      "state": "full",
+      "version": "0475"
+    },
+    "deviceId": "LeakSensor-2",
+    "event": "LeakSensor.StatusChange",
+    "msgid": "1798861953348",
+    "time": 1798861953349
+  },
+  "raw_type": "LeakSensor",
+  "sequence": 2,
+  "topic": "ylsubnet/REDACTED_NET_ID/LeakSensor-2/report"
+}

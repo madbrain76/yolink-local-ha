@@ -1,0 +1,41 @@
+{
+  "captured_at": "2027-01-02T03:51:14.401084+00:00",
+  "device_id": "LeakSensor-2",
+  "device_name": "LeakSensor-2",
+  "display_type": "LeakSensor",
+  "env_name": "YOLINK_LEAK_7904_SERIAL",
+  "raw_type": "LeakSensor",
+  "request": {
+    "method": "LeakSensor.getState",
+    "targetDevice": "LeakSensor-2",
+    "token": "REDACTED"
+  },
+  "response": {
+    "code": "000000",
+    "data": {
+      "online": true,
+      "reportAt": "2027-01-02T03:44:30.860Z",
+      "state": {
+        "alarmState": {
+          "detectorError": false,
+          "freezeError": false,
+          "reminder": false,
+          "stayError": false
+        },
+        "battery": 3,
+        "beep": false,
+        "devTemperature": 25,
+        "interval": 240,
+        "sensitivity": "high",
+        "sensorMode": "WaterPeak",
+        "state": "full",
+        "supportChangeMode": true,
+        "version": "0475"
+      }
+    },
+    "desc": "Success",
+    "method": "LeakSensor.getState",
+    "msgid": 1798861874400,
+    "time": 1798861874400
+  }
+}
